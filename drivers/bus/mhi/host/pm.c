@@ -646,7 +646,7 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
 		enum mhi_state cur_state = mhi_get_mhi_state(mhi_cntrl);
 		enum mhi_ee_type cur_ee = mhi_get_exec_env(mhi_cntrl);
 
-		if (cur_ee == MHI_EE_MAX) {
+		if ((u32)cur_ee >= MHI_EE_MAX) {
 			enum mhi_pm_state pm_state;
 
 			/*
