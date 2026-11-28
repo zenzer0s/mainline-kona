@@ -12,6 +12,7 @@
 #include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 #include <linux/goodix_fp_notify.h>
 #include <linux/synaptics_tcm_notify.h>
 
@@ -37,7 +38,9 @@ struct amb655x {
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
 	struct mutex lock;
+	struct delayed_work bl_restore_work;
 	bool prepared;
+	bool bl_ready;
 	bool hbm_user;
 	bool hbm_fp;
 	bool hbm_hw;
@@ -203,30 +206,52 @@ static int amb655x_on(struct amb655x *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				     0x20);
 
+	/* Keep pixels blanked (0 nits) until the first clean frame reaches GRAM */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+				     0x00, 0x00);
+
+	/* Stock 4.19 110ms Sleep-Out settle wait (0x6E) before Display On */
+	mipi_dsi_msleep(&dsi_ctx, 110);
+
 	return dsi_ctx.accum_err;
 }
 
 static int amb655x_apply_hbm_locked(struct amb655x *ctx, bool enable);
 static int amb655x_apply_brightness_locked(struct amb655x *ctx, u16 brightness);
 
+static void amb655x_bl_restore_work(struct work_struct *work)
+{
+	struct amb655x *ctx = container_of(to_delayed_work(work),
+					   struct amb655x, bl_restore_work);
+
+	mutex_lock(&ctx->lock);
+	if (ctx->prepared) {
+		ctx->bl_ready = true;
+		if (ctx->hbm_user || ctx->hbm_fp)
+			amb655x_apply_hbm_locked(ctx, true);
+		else if (ctx->saved_brightness > 0)
+			amb655x_apply_brightness_locked(ctx, ctx->saved_brightness);
+	}
+	mutex_unlock(&ctx->lock);
+}
+
 static int amb655x_enable(struct drm_panel *panel)
 {
 	struct amb655x *ctx = to_amb655x(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	mipi_dsi_msleep(&dsi_ctx, 110);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0x5a, 0x5a);
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_ENTER_NORMAL_MODE);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
 
 	if (!dsi_ctx.accum_err) {
-		mutex_lock(&ctx->lock);
-		if (ctx->hbm_user || ctx->hbm_fp)
-			amb655x_apply_hbm_locked(ctx, true);
-		else if (ctx->saved_brightness > 0)
-			amb655x_apply_brightness_locked(ctx, ctx->saved_brightness);
-		mutex_unlock(&ctx->lock);
+		/*
+		 * Defer illumination by ~25ms so DPU flushes the first clean
+		 * frame (copied boot splash or UI) into panel GRAM before
+		 * raising brightness from 0, preventing reset-GRAM glitch/snow.
+		 */
+		schedule_delayed_work(&ctx->bl_restore_work, msecs_to_jiffies(25));
 
 		gf_notify_screen_state(true);
 		synaptics_tcm_notify_screen_state(true);
@@ -284,6 +309,7 @@ static int amb655x_prepare(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	ctx->prepared = true;
+	ctx->bl_ready = false;
 	ctx->hbm_hw = false;
 	ctx->bl_hbm = false;
 	mutex_unlock(&ctx->lock);
@@ -297,8 +323,11 @@ static int amb655x_unprepare(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
 
+	cancel_delayed_work_sync(&ctx->bl_restore_work);
+
 	mutex_lock(&ctx->lock);
 	ctx->prepared = false;
+	ctx->bl_ready = false;
 	ctx->hbm_fp = false;
 	ctx->hbm_hw = false;
 	ctx->bl_hbm = false;
@@ -331,7 +360,7 @@ static const struct drm_display_mode amb655x_120_mode = {
 	.vtotal = 2400 + 1208 + 4 + 8,
 	.width_mm = 70,
 	.height_mm = 151,
-	.type = DRM_MODE_TYPE_DRIVER,
+	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
 static const struct drm_display_mode amb655x_60_mode = {
@@ -558,7 +587,7 @@ static int amb655x_bl_update_status(struct backlight_device *bl)
 
 	mutex_lock(&ctx->lock);
 	ctx->saved_brightness = brightness;
-	if (!ctx->hbm_hw)
+	if (ctx->bl_ready && !ctx->hbm_hw)
 		ret = amb655x_apply_brightness_locked(ctx, brightness);
 	mutex_unlock(&ctx->lock);
 
@@ -628,13 +657,14 @@ static int amb655x_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return ret;
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
 
 	ctx->dsi = dsi;
 	mutex_init(&ctx->lock);
+	INIT_DELAYED_WORK(&ctx->bl_restore_work, amb655x_bl_restore_work);
 	ctx->saved_brightness = AMB655X_DEFAULT_BRIGHTNESS;
 	mipi_dsi_set_drvdata(dsi, ctx);
 	g_amb655x_ctx = ctx;
@@ -692,6 +722,8 @@ static void amb655x_remove(struct mipi_dsi_device *dsi)
 {
 	struct amb655x *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
+
+	cancel_delayed_work_sync(&ctx->bl_restore_work);
 
 	if (ctx->oplus_kobj) {
 		sysfs_remove_group(ctx->oplus_kobj, &amb655x_oplus_attr_group);
