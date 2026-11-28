@@ -118,6 +118,8 @@ struct msm_vm_bind_job {
 	struct msm_mmu_prealloc prealloc;
 	/** @vm_ops: a list of struct msm_vm_op */
 	struct list_head vm_ops;
+	/** @free_work: async worker to release GEM refs off the scheduler wq */
+	struct work_struct free_work;
 	/** @bos_pinned: are the GEM objects being bound pinned? */
 	bool bos_pinned;
 	/** @nr_ops: the number of userspace requested ops */
@@ -685,6 +687,7 @@ msm_vma_job_run(struct drm_sched_job *_job)
 	struct msm_drm_private *priv = job->vm->drm->dev_private;
 	struct msm_gem_vm *vm = to_msm_vm(job->vm);
 	struct drm_gem_object *obj;
+	struct msm_vm_op *op;
 	int ret = vm->unusable ? -EINVAL : 0;
 
 	vm_dbg("");
@@ -692,16 +695,21 @@ msm_vma_job_run(struct drm_sched_job *_job)
 	mutex_lock(&vm->mmu_lock);
 	vm->mmu->prealloc = &job->prealloc;
 
-	while (!list_empty(&job->vm_ops)) {
-		struct msm_vm_op *op =
-			list_first_entry(&job->vm_ops, struct msm_vm_op, node);
-
+	/*
+	 * Do not drop GEM object references (drm_gem_object_put) here:
+	 * run_job executes in the dma_fence signaling critical path on the
+	 * ordered msm-vm-bind workqueue, and freeing an imported PRIME object
+	 * calls dma_buf_unmap_attachment_unlocked() -> ww_mutex_lock(resv),
+	 * which AB-BA deadlocks against an importer holding dmabuf->resv in
+	 * dma_buf_map_attachment() while waiting on this job's dma_fence.
+	 * Defer all op->obj puts and list cleanup to msm_vma_job_free_work().
+	 */
+	list_for_each_entry(op, &job->vm_ops, node) {
 		switch (op->op) {
 		case MSM_VM_OP_MAP:
 			/*
-			 * On error, stop trying to map new things.. but we
-			 * still want to process the unmaps (or in particular,
-			 * the drm_gem_object_put()s)
+			 * On error, stop trying to map new things, but still
+			 * process unmaps so stale pgtable entries are cleared.
 			 */
 			if (!ret)
 				ret = vm_map_op(vm, &op->map);
@@ -710,9 +718,6 @@ msm_vma_job_run(struct drm_sched_job *_job)
 			vm_unmap_op(vm, &op->unmap);
 			break;
 		}
-		drm_gem_object_put(op->obj);
-		list_del(&op->node);
-		kfree(op);
 	}
 
 	vm->mmu->prealloc = NULL;
@@ -738,11 +743,33 @@ msm_vma_job_run(struct drm_sched_job *_job)
 }
 
 static void
+msm_vma_job_free_work(struct work_struct *work)
+{
+	struct msm_vm_bind_job *job =
+		container_of(work, struct msm_vm_bind_job, free_work);
+	struct drm_gem_object *obj;
+
+	while (!list_empty(&job->vm_ops)) {
+		struct msm_vm_op *op =
+			list_first_entry(&job->vm_ops, struct msm_vm_op, node);
+
+		if (op->obj)
+			drm_gem_object_put(op->obj);
+		list_del(&op->node);
+		kfree(op);
+	}
+
+	job_foreach_bo (obj, job)
+		drm_gem_object_put(obj);
+
+	kfree(job);
+}
+
+static void
 msm_vma_job_free(struct drm_sched_job *_job)
 {
 	struct msm_vm_bind_job *job = to_msm_vm_bind_job(_job);
 	struct msm_gem_vm *vm = to_msm_vm(job->vm);
-	struct drm_gem_object *obj;
 
 	vm->mmu->funcs->prealloc_cleanup(vm->mmu, &job->prealloc);
 
@@ -750,23 +777,23 @@ msm_vma_job_free(struct drm_sched_job *_job)
 
 	drm_sched_job_cleanup(_job);
 
-	job_foreach_bo (obj, job)
-		drm_gem_object_put(obj);
+	wake_up(&vm->prealloc_throttle.wait);
 
+	/*
+	 * Keep submitqueue/fence puts synchronous so queue->_vm_bind_entity
+	 * is always destroyed before msm_gem_vm_close() calls drm_sched_fini()
+	 * and frees sched->sched_rq.
+	 */
 	msm_submitqueue_put(job->queue);
 	dma_fence_put(job->fence);
 
-	/* In error paths, we could have unexecuted ops: */
-	while (!list_empty(&job->vm_ops)) {
-		struct msm_vm_op *op =
-			list_first_entry(&job->vm_ops, struct msm_vm_op, node);
-		list_del(&op->node);
-		kfree(op);
-	}
-
-	wake_up(&vm->prealloc_throttle.wait);
-
-	kfree(job);
+	/*
+	 * Offload GEM object puts off the ordered drm_sched submit_wq so
+	 * dma_buf_unmap_attachment_unlocked() can never block subsequent
+	 * VM_BIND jobs waiting to run and signal their fences.
+	 */
+	INIT_WORK(&job->free_work, msm_vma_job_free_work);
+	queue_work(system_unbound_wq, &job->free_work);
 }
 
 static const struct drm_sched_backend_ops msm_vm_bind_ops = {
