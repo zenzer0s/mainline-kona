@@ -1316,8 +1316,9 @@ static void mhi_pci_soc_reset_quiet(struct mhi_pci_device *mhi_pdev)
 	pci_set_power_state(pdev, PCI_D0);
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
 	pci_restore_state(pdev);
-	if (pci_enable_device(pdev) == 0)
-		pci_set_master(pdev);
+	if (!pci_is_enabled(pdev))
+		pci_enable_device(pdev);
+	pci_set_master(pdev);
 
 	mhi_pci_disable_rp_aer(pdev);
 }
@@ -1644,17 +1645,28 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	}
 
 	clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+
+	if (mhi_pdev->poll_irqs) {
+		unsigned long link_deadline = jiffies + msecs_to_jiffies(5000);
+
+		WRITE_ONCE(mhi_cntrl->ctrl_irq_seen, false);
+		mhi_pci_disable_rp_aer(pdev);
+		/*
+		 * After SAHARA_RESET_CMD or a modem crash, SDX55 briefly drops
+		 * off PCIe while rebooting to PBL. Wait for config space to
+		 * come back before restoring BARs/MSI.
+		 */
+		while (time_before(jiffies, link_deadline) &&
+		       !mhi_pci_is_alive(mhi_cntrl))
+			msleep(100);
+	}
+
 	pci_set_power_state(pdev, PCI_D0);
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
 	pci_restore_state(pdev);
-	if (pci_enable_device(pdev) == 0)
-		pci_set_master(pdev);
-
-	if (mhi_pdev->poll_irqs) {
-		WRITE_ONCE(mhi_cntrl->ctrl_irq_seen, false);
-		/* Flashless SDX55: force SoC reset back to PBL before re-booting */
-		mhi_pci_soc_reset_quiet(mhi_pdev);
-	}
+	if (!pci_is_enabled(pdev))
+		pci_enable_device(pdev);
+	pci_set_master(pdev);
 
 	if (!mhi_pci_is_alive(mhi_cntrl))
 		goto err_try_reset;
@@ -1664,13 +1676,21 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 		goto err_try_reset;
 
 	if (mhi_pdev->poll_irqs) {
-		unsigned long deadline = jiffies + msecs_to_jiffies(3000);
-		enum mhi_ee_type ee;
+		unsigned long deadline;
+		enum mhi_ee_type ee = mhi_get_exec_env(mhi_cntrl);
 
 		/*
-		 * Wait for PBL after mhi_prepare_for_power_up() has remapped
-		 * mhi_cntrl->bhi (mhi_unprepare_after_power_down() cleared it).
+		 * If the modem is not already in PBL (e.g. wedged in SBL/AMSS),
+		 * issue an SoC reset now that BHI is mapped and PCI is restored.
 		 */
+		if (ee != MHI_EE_PBL) {
+			dev_warn(&pdev->dev,
+				 "recovery device in non-PBL ee %d, issuing SoC reset\n",
+				 ee);
+			mhi_pci_soc_reset_quiet(mhi_pdev);
+		}
+
+		deadline = jiffies + msecs_to_jiffies(5000);
 		while (time_before(jiffies, deadline)) {
 			ee = mhi_get_exec_env(mhi_cntrl);
 			if (ee == MHI_EE_PBL)

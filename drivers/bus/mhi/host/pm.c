@@ -646,10 +646,27 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
 		enum mhi_state cur_state = mhi_get_mhi_state(mhi_cntrl);
 		enum mhi_ee_type cur_ee = mhi_get_exec_env(mhi_cntrl);
 
-		if (cur_state == MHI_STATE_SYS_ERR)
+		if (cur_ee == MHI_EE_MAX) {
+			enum mhi_pm_state pm_state;
+
+			/*
+			 * PCIe link is down / BAR reads 0xffffffff (e.g.
+			 * SAHARA_RESET_CMD or sudden modem reset). Polling
+			 * MHICTRL_RESET would stall for timeout_ms (20+ s)
+			 * and block controller recovery_work.
+			 */
+			dev_warn(dev, "Device link down during SYS_ERR; skipping MHI Reset\n");
+			write_lock_irq(&mhi_cntrl->pm_lock);
+			pm_state = mhi_tryset_pm_state(mhi_cntrl,
+						       MHI_PM_SYS_ERR_FAIL);
+			write_unlock_irq(&mhi_cntrl->pm_lock);
+			if (pm_state != MHI_PM_SYS_ERR_FAIL)
+				goto exit_sys_error_transition;
+		} else if (cur_state == MHI_STATE_SYS_ERR) {
 			reset_device = true;
-		else if (cur_ee != MHI_EE_PBL && cur_ee != MHI_EE_SBL)
+		} else if (cur_ee != MHI_EE_PBL && cur_ee != MHI_EE_SBL) {
 			reset_device = true;
+		}
 	}
 
 	/* Trigger MHI RESET so that the device will not access host memory */
@@ -728,6 +745,15 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
 		er_ctxt->rp = er_ctxt->rbase;
 		er_ctxt->wp = er_ctxt->rbase;
 	}
+
+	/*
+	 * If MHI Reset failed or the PCIe link went down, leave recovery to
+	 * the controller driver instead of queueing DEV_ST_TRANSITION_READY
+	 * (which would stall st_worker for another timeout_ms polling reset).
+	 */
+	if (mhi_cntrl->pm_state == MHI_PM_SYS_ERR_FAIL ||
+	    MHI_PM_IN_FATAL_STATE(mhi_cntrl->pm_state))
+		goto exit_sys_error_transition;
 
 	/* Transition to next state */
 	if (MHI_IN_PBL(mhi_get_exec_env(mhi_cntrl))) {
@@ -1142,6 +1168,9 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
 	mhi_write_reg(mhi_cntrl, mhi_cntrl->bhi, BHI_INTVEC, 0);
 	mhi_cntrl->pm_state = MHI_PM_POR;
 	mhi_cntrl->ee = MHI_EE_MAX;
+	mhi_cntrl->dbg_ee_queued = MHI_EE_PBL;
+	mhi_cntrl->dbg_last_state = MHI_STATE_MAX;
+	mhi_cntrl->dbg_last_ee = MHI_EE_MAX;
 	current_ee = mhi_get_exec_env(mhi_cntrl);
 	write_unlock_irq(&mhi_cntrl->pm_lock);
 
