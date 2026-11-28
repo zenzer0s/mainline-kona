@@ -660,6 +660,7 @@ static void mp2650_monitor_work(struct work_struct *work)
 {
 	struct mp2650_charger *chg =
 		container_of(work, struct mp2650_charger, monitor_work.work);
+	struct mp2650_tcpm_state st = {};
 	unsigned int stat = 0;
 	enum mp2650_jeita_zone new_zone;
 	bool vin_pg, changed = false;
@@ -669,11 +670,22 @@ static void mp2650_monitor_work(struct work_struct *work)
 		return;
 
 	vin_pg = !!(stat & MP2650_STAT_VIN_PG);
+	if (!vin_pg)
+		power_supply_for_each_psy(&st, mp2650_match_tcpm_psy);
 
 	mutex_lock(&chg->lock);
-	if (!vin_pg && !chg->online) {
+	if (!vin_pg && (!st.found || !st.online)) {
+		bool was_online = chg->online;
+
+		chg->online = false;
+		chg->jeita_zone = MP2650_JEITA_NORMAL;
+		chg->tcpm_ichg_ua = min(chg->max_ichg_ua, (u32)MP2650_DEFAULT_ICHG_UA);
+		chg->last_stat = stat & (MP2650_STAT_VIN_PG | MP2650_STAT_CHG_MASK);
 		mp2650_set_adc_enable_locked(chg, false);
 		mutex_unlock(&chg->lock);
+
+		if (was_online && chg->psy)
+			power_supply_changed(chg->psy);
 		return;
 	}
 
@@ -727,6 +739,15 @@ static void mp2650_supply_work(struct work_struct *work)
 
 		if (chg->psy)
 			power_supply_changed(chg->psy);
+		return;
+	}
+
+	/*
+	 * TCPM already reported unplug while VBUS input capacitance is still
+	 * bleeding down past VIN_PG; re-check quickly instead of waiting 15 s.
+	 */
+	if (st.found && !st.online && vin_pg) {
+		mod_delayed_work(system_wq, &chg->supply_work, msecs_to_jiffies(250));
 		return;
 	}
 
