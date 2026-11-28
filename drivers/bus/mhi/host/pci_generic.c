@@ -1316,9 +1316,8 @@ static void mhi_pci_soc_reset_quiet(struct mhi_pci_device *mhi_pdev)
 	pci_set_power_state(pdev, PCI_D0);
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
 	pci_restore_state(pdev);
-	if (!pci_is_enabled(pdev))
-		pci_enable_device(pdev);
-	pci_set_master(pdev);
+	if (pci_is_enabled(pdev) || pci_enable_device(pdev) == 0)
+		pci_set_master(pdev);
 
 	mhi_pci_disable_rp_aer(pdev);
 }
@@ -1664,9 +1663,8 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	pci_set_power_state(pdev, PCI_D0);
 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
 	pci_restore_state(pdev);
-	if (!pci_is_enabled(pdev))
-		pci_enable_device(pdev);
-	pci_set_master(pdev);
+	if (pci_is_enabled(pdev) || pci_enable_device(pdev) == 0)
+		pci_set_master(pdev);
 
 	if (!mhi_pci_is_alive(mhi_cntrl))
 		goto err_try_reset;
