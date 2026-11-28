@@ -893,7 +893,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 bus_unreg:
 	bus_unregister_notifier(&platform_bus_type, &qcom->bus_nb);
-interconnect_exit:
 	dwc3_qcom_interconnect_exit(qcom);
 depopulate:
 	of_platform_depopulate(&pdev->dev);
