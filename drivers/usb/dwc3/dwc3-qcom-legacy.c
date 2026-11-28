@@ -84,8 +84,10 @@ struct dwc3_qcom {
 	struct extcon_dev	*host_edev;
 	struct notifier_block	vbus_nb;
 	struct notifier_block	host_nb;
+	struct notifier_block	bus_nb;
 
 	enum usb_dr_mode	mode;
+	enum usb_role		current_role;
 	bool			is_suspended;
 	bool			pm_suspended;
 	struct icc_path		*icc_path_ddr;
@@ -129,6 +131,59 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_HS_PHY_CTRL,
 				  UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
 	}
+}
+
+static void dwc3_qcom_legacy_set_role_notifier(struct dwc3 *dwc,
+					       enum usb_role next_role)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
+
+	if (!qcom || qcom->mode == USB_DR_MODE_HOST)
+		return;
+
+	if (qcom->current_role == next_role)
+		return;
+
+	if (pm_runtime_resume_and_get(qcom->dev)) {
+		dev_dbg(qcom->dev, "Failed to resume device\n");
+		return;
+	}
+
+	dwc3_qcom_vbus_override_enable(qcom, next_role == USB_ROLE_DEVICE);
+
+	pm_runtime_mark_last_busy(qcom->dev);
+	pm_runtime_put_sync(qcom->dev);
+
+	qcom->current_role = next_role;
+}
+
+static const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops = {
+	.pre_set_role	= dwc3_qcom_legacy_set_role_notifier,
+};
+
+static void dwc3_qcom_attach_glue_ops(struct dwc3_qcom *qcom)
+{
+	struct dwc3 *dwc;
+
+	if (!qcom->dwc3)
+		return;
+
+	dwc = platform_get_drvdata(qcom->dwc3);
+	if (dwc && !dwc->glue_ops)
+		dwc->glue_ops = &dwc3_qcom_legacy_glue_ops;
+}
+
+static int dwc3_qcom_bus_notifier(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, bus_nb);
+	struct device *dev = data;
+
+	if (action == BUS_NOTIFY_BOUND_DRIVER &&
+	    qcom->dwc3 && dev == &qcom->dwc3->dev)
+		dwc3_qcom_attach_glue_ops(qcom);
+
+	return NOTIFY_DONE;
 }
 
 static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
@@ -804,15 +859,26 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto depopulate;
 
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
+	qcom->current_role = (qcom->mode == USB_DR_MODE_HOST) ?
+			     USB_ROLE_HOST : USB_ROLE_DEVICE;
 
 	/* enable vbus override for device mode */
 	if (qcom->mode != USB_DR_MODE_HOST)
 		dwc3_qcom_vbus_override_enable(qcom, true);
 
+	/*
+	 * Hook role-switch notifications onto the child dwc3 core so Type-C
+	 * USB_ROLE_NONE / USB_ROLE_HOST transitions clear QSCRATCH VBUS_VALID
+	 * even when no extcon is present (mirrors dwc3-qcom.c).
+	 */
+	qcom->bus_nb.notifier_call = dwc3_qcom_bus_notifier;
+	bus_register_notifier(&platform_bus_type, &qcom->bus_nb);
+	dwc3_qcom_attach_glue_ops(qcom);
+
 	/* register extcon to override sw_vbus on Vbus change later */
 	ret = dwc3_qcom_register_extcon(qcom);
 	if (ret)
-		goto interconnect_exit;
+		goto bus_unreg;
 
 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
 	device_init_wakeup(&pdev->dev, wakeup_source);
@@ -825,6 +891,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	return 0;
 
+bus_unreg:
+	bus_unregister_notifier(&platform_bus_type, &qcom->bus_nb);
 interconnect_exit:
 	dwc3_qcom_interconnect_exit(qcom);
 depopulate:
@@ -847,6 +915,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int i;
 
+	bus_unregister_notifier(&platform_bus_type, &qcom->bus_nb);
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
 
