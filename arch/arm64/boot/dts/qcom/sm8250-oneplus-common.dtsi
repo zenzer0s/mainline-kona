@@ -974,6 +974,8 @@
 
 &pon {
 	mode-normal = <0x3e>;
+	mode-shell = <0x3e>;
+	mode-userrequested = <0x3e>;
 	mode-bootloader = <0x2>;
 	mode-recovery = <0x1>;
 	mode-rtc = <0x3>;
