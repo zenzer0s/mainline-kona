@@ -413,6 +413,10 @@ static int mhi_pm_mission_mode_transition(struct mhi_controller *mhi_cntrl)
 		wake_up_all(&mhi_cntrl->state_event);
 		return -EIO;
 	}
+	if (mhi_cntrl->ee == ee) {
+		write_unlock_irq(&mhi_cntrl->pm_lock);
+		return 0;
+	}
 	mhi_cntrl->ee = ee;
 	write_unlock_irq(&mhi_cntrl->pm_lock);
 
@@ -843,6 +847,11 @@ void mhi_pm_st_worker(struct work_struct *work)
 			break;
 		case DEV_ST_TRANSITION_SBL:
 			write_lock_irq(&mhi_cntrl->pm_lock);
+			if (mhi_cntrl->ee == MHI_EE_SBL ||
+			    MHI_IN_MISSION_MODE(mhi_cntrl->ee)) {
+				write_unlock_irq(&mhi_cntrl->pm_lock);
+				break;
+			}
 			mhi_cntrl->ee = MHI_EE_SBL;
 			write_unlock_irq(&mhi_cntrl->pm_lock);
 			/*
