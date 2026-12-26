@@ -2227,8 +2227,32 @@ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 	int i;
 
 	if (mhi_pdev->no_m3) {
+		int err;
+
 		if (!pdev->is_virtfn)
 			timer_delete_sync(&mhi_pdev->health_check_timer);
+
+		if (test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
+		    mhi_cntrl->ee == MHI_EE_AMSS) {
+			/*
+			 * Enter MHI M3 while staying in PCIe D0 so SDX55
+			 * releases its L0 hold and lets PCIe2 enter L1.2 for
+			 * ADSP pcie_drv handoff without triggering D3hot.
+			 */
+			err = mhi_pm_suspend(mhi_cntrl);
+			if (err) {
+				dev_err(&pdev->dev,
+					"failed to enter M3 in D0: %d\n", err);
+				if (!pdev->is_virtfn) {
+					unsigned long period = mhi_pdev->poll_irqs ?
+							       30 * HZ : HEALTH_CHECK_PERIOD;
+					mod_timer(&mhi_pdev->health_check_timer,
+						  jiffies + period);
+				}
+				return err;
+			}
+			set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+		}
 
 		mhi_pdev->wake_irq_mask = 0;
 		if (test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
@@ -2243,7 +2267,7 @@ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 		/*
 		 * Save PCI state while staying in D0 so pci_pm_suspend_noirq()
 		 * skips pci_prepare_to_sleep() and keeps both the endpoint and
-		 * root port in D0 with ASPM L1 + MHI M2 active across s2idle.
+		 * root port in D0 across s2idle.
 		 */
 		pci_save_state(pdev);
 		return 0;
@@ -2266,6 +2290,15 @@ static int __maybe_unused mhi_pci_resume(struct device *dev)
 				disable_irq_wake(mhi_cntrl->irq[i]);
 		}
 		mhi_pdev->wake_irq_mask = 0;
+
+		if (test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status)) {
+			ret = mhi_pm_resume(mhi_cntrl);
+			if (ret) {
+				dev_err(&pdev->dev,
+					"failed to resume from M3 in D0: %d\n", ret);
+				queue_work(system_long_wq, &mhi_pdev->recovery_work);
+			}
+		}
 
 		if (!pdev->is_virtfn &&
 		    test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
