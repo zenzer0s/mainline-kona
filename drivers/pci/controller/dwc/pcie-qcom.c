@@ -1061,6 +1061,15 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
 	/* MAC PHY_POWERDOWN MUX DISABLE  */
 	val = readl(pcie->parf + PARF_SYS_CTRL);
 	val &= ~MAC_PHY_POWERDOWN_IN_P2_D_MUX_EN;
+	if (of_device_is_compatible(dev->of_node, "qcom,pcie-sm8250")) {
+		/*
+		 * Match SM8250 L1SS PARF_SYS_CTRL configuration (0x3656):
+		 * clear BIT(3) so AUX clock and core clock are synchronous for
+		 * L1SS, and set L1_CLK_RMV_DIS | CORE_CLK_CGC_DIS.
+		 */
+		val &= ~BIT(3);
+		val |= L1_CLK_RMV_DIS | CORE_CLK_CGC_DIS;
+	}
 	writel(val, pcie->parf + PARF_SYS_CTRL);
 
 	val = readl(pcie->parf + PARF_MHI_CLOCK_RESET_CTRL);
@@ -1925,6 +1934,7 @@ struct qcom_pcie_drv_info {
 	u16 seq;
 	u16 reply_seq;
 	u32 ack_status;
+	u16 saved_link_speed;
 	bool logged;
 	struct completion completion;
 };
@@ -2040,11 +2050,74 @@ static int qcom_pcie_drv_send_cmd(struct qcom_pcie *pcie,
 	return 0;
 }
 
+static int qcom_pcie_drv_set_link_speed(struct qcom_pcie *pcie, u16 target_speed)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct device *dev = pci->dev;
+	u16 exp_cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	u16 lnksta, lnkctl, lnkctl2, cur_speed;
+	u32 val;
+	int i, ret = 0;
+
+	if (!exp_cap)
+		return -ENODEV;
+
+	lnksta = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKSTA);
+	cur_speed = lnksta & PCI_EXP_LNKSTA_CLS;
+	if (cur_speed == target_speed)
+		return 0;
+
+	/* Hold link in L0 via PARF_PM_CTRL (matches downstream msm_pcie_prevent_l1) */
+	val = readl(pcie->parf + PARF_PM_CTRL);
+	val |= REQ_NOT_ENTR_L1;
+	writel(val, pcie->parf + PARF_PM_CTRL);
+
+	for (i = 0; i < 50; i++) {
+		if ((readl_relaxed(pcie->parf + PARF_LTSSM) & 0x3f) == 0x11)
+			break;
+		udelay(100);
+	}
+
+	lnkctl2 = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKCTL2);
+	lnkctl2 = (lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | target_speed;
+	dw_pcie_writew_dbi(pci, exp_cap + PCI_EXP_LNKCTL2, lnkctl2);
+
+	lnkctl = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKCTL);
+	dw_pcie_writew_dbi(pci, exp_cap + PCI_EXP_LNKCTL,
+			   lnkctl | PCI_EXP_LNKCTL_RL);
+
+	for (i = 0; i < 100; i++) {
+		lnksta = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKSTA);
+		if (!(lnksta & PCI_EXP_LNKSTA_LT))
+			break;
+		udelay(500);
+	}
+
+	/* Allow L1 again (matches downstream msm_pcie_allow_l1) */
+	val = readl(pcie->parf + PARF_PM_CTRL);
+	val &= ~REQ_NOT_ENTR_L1;
+	writel(val, pcie->parf + PARF_PM_CTRL);
+
+	lnksta = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKSTA);
+	if ((lnksta & PCI_EXP_LNKSTA_CLS) != target_speed) {
+		dev_warn(dev, "PCIe DRV RC%u: speed switch Gen%u->Gen%u got Gen%u (lnksta=0x%04x)\n",
+			 pcie->drv->dev_id, cur_speed, target_speed,
+			 lnksta & PCI_EXP_LNKSTA_CLS, lnksta);
+		ret = -EIO;
+	} else {
+		dev_info(dev, "PCIe DRV RC%u: switched link Gen%u->Gen%u\n",
+			 pcie->drv->dev_id, cur_speed, target_speed);
+	}
+
+	return ret;
+}
+
 static int qcom_pcie_drv_suspend(struct qcom_pcie *pcie)
 {
 	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
 	struct device *dev = pcie->pci->dev;
 	struct qcom_pcie_port *port;
+	u16 exp_cap = dw_pcie_find_capability(pcie->pci, PCI_CAP_ID_EXP);
 	int i, ret;
 
 	if (!pcie->drv || !READ_ONCE(qcom_pcie_drv_rpdev))
@@ -2053,6 +2126,19 @@ static int qcom_pcie_drv_suspend(struct qcom_pcie *pcie)
 	if (!dw_pcie_link_up(pcie->pci))
 		return -ENODEV;
 
+	pcie->drv->saved_link_speed = 0;
+	if (exp_cap && pcie->drv->dev_id == 2) {
+		u16 cur_speed = dw_pcie_readw_dbi(pcie->pci,
+						  exp_cap + PCI_EXP_LNKSTA) &
+				PCI_EXP_LNKSTA_CLS;
+
+		if (cur_speed > PCI_EXP_LNKSTA_CLS_2_5GB) {
+			if (!qcom_pcie_drv_set_link_speed(pcie,
+							  PCI_EXP_LNKSTA_CLS_2_5GB))
+				pcie->drv->saved_link_speed = cur_speed;
+			mdelay(20);
+		}
+	}
 	ret = qcom_pcie_drv_send_cmd(pcie, &pcie->drv->drv_enable);
 	if (ret)
 		return ret;
@@ -2157,6 +2243,11 @@ static int qcom_pcie_drv_resume(struct qcom_pcie *pcie)
 	WRITE_ONCE(pcie->pci->cfg_access_disabled, false);
 	smp_wmb();
 	pcie->drv_suspended = false;
+
+	if (pcie->drv->saved_link_speed) {
+		qcom_pcie_drv_set_link_speed(pcie, pcie->drv->saved_link_speed);
+		pcie->drv->saved_link_speed = 0;
+	}
 
 	qcom_pcie_icc_opp_update(pcie);
 
