@@ -998,6 +998,16 @@ static const struct adreno_info a6xx_gpus[] = {
 			.protect = &a650_protect,
 			.gmu_cgc_mode = 0x00020202,
 			.prim_fifo_threshold = 0x00300200,
+			.bcms = (const struct a6xx_bcm[]) {
+				{ .name = "SH0", .buswidth = 16 },
+				{ .name = "MC0", .buswidth = 4 },
+				{
+					.name = "ACV",
+					.fixed = true,
+					.perfmode = BIT(3),
+				},
+				{ /* sentinel */ },
+			},
 		},
 		.speedbins = ADRENO_SPEEDBINS(
 			{ 0, 0 },

@@ -922,9 +922,16 @@
 };
 
 /*
- * Undervolt and rework Adreno 650 GPU frequency steps (150-670 MHz),
- * ported from oplus-kona/android_kernel_oneplus_sm8250 commit 569dad0de1dc.
+ * Wire GPU memory interconnect and undervolted Adreno 650 OPPs (150-670 MHz)
+ * with DDR8 peak bandwidth votes for GMU HFI bus scaling (ported from 4.19
+ * kona-v2-gpu.dtsi / oplus-kona commit 569dad0de1dc).
  */
+&gpu {
+	interconnects = <&gem_noc MASTER_GRAPHICS_3D QCOM_ICC_TAG_ALWAYS
+			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+	interconnect-names = "gfx-mem";
+};
+
 &gpu_opp_table {
 	/delete-node/ opp-525000000;
 	/delete-node/ opp-490000000;
@@ -934,42 +941,49 @@
 	opp-670000000 {
 		opp-hz = /bits/ 64 <670000000>;
 		opp-level = <225>;
+		opp-peak-kBps = <10687500>;
 		opp-supported-hw = <0xf>;
 	};
 
 	opp-587000000 {
 		opp-hz = /bits/ 64 <587000000>;
 		opp-level = <129>;
+		opp-peak-kBps = <10687500>;
 		opp-supported-hw = <0xf>;
 	};
 
 	opp-510000000 {
 		opp-hz = /bits/ 64 <510000000>;
 		opp-level = <66>;
+		opp-peak-kBps = <6074218>;
 		opp-supported-hw = <0xf>;
 	};
 
 	opp-400000000 {
 		opp-hz = /bits/ 64 <400000000>;
 		opp-level = <1>;
+		opp-peak-kBps = <6074218>;
 		opp-supported-hw = <0xf>;
 	};
 
 	opp-330000000 {
 		opp-hz = /bits/ 64 <330000000>;
 		opp-level = <1>;
+		opp-peak-kBps = <1761718>;
 		opp-supported-hw = <0xf>;
 	};
 
 	opp-205000000 {
 		opp-hz = /bits/ 64 <205000000>;
 		opp-level = <1>;
+		opp-peak-kBps = <1171875>;
 		opp-supported-hw = <0xf>;
 	};
 
 	opp-150000000 {
 		opp-hz = /bits/ 64 <150000000>;
 		opp-level = <1>;
+		opp-peak-kBps = <1171875>;
 		opp-supported-hw = <0xf>;
 	};
 };
