@@ -15,6 +15,7 @@ struct qrtr_mhi_dev {
 	struct qrtr_endpoint ep;
 	struct mhi_device *mhi_dev;
 	struct device *dev;
+	bool unprepared;
 };
 
 /* From MHI to QRTR */
@@ -166,6 +167,7 @@ MODULE_DEVICE_TABLE(mhi, qcom_mhi_qrtr_id_table);
 static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	enum mhi_state state;
 
 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
@@ -177,6 +179,7 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 		return 0;
 
 	mhi_unprepare_from_transfer(mhi_dev);
+	qdev->unprepared = true;
 
 	return 0;
 }
@@ -184,17 +187,18 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
-	enum mhi_state state;
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	int rc;
 
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
 	/*
-	 * If the device is in suspend state, we won't unprepare channels
-	 * in suspend callback, therefore no need to prepare channels when
-	 * resume.
+	 * Only re-prepare channels if suspend_late() actually unprepared them.
+	 * Endpoints resuming from L2/D3cold may briefly report RESET before
+	 * their PCI driver runs mhi_pm_resume_force().
 	 */
-	if (state == MHI_STATE_M3)
+	if (!qdev->unprepared)
 		return 0;
+
+	qdev->unprepared = false;
 
 	rc = mhi_prepare_for_transfer(mhi_dev);
 	if (rc) {
