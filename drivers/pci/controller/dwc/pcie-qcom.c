@@ -9,6 +9,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/crc8.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -31,6 +32,7 @@
 #include <linux/phy/phy.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/rpmsg.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/units.h>
@@ -58,6 +60,7 @@
 #define PARF_SLV_DBI_ELBI			0x1b4
 #define PARF_SID_OFFSET				0x234
 #define PARF_BDF_TRANSLATE_CFG			0x24c
+#define PARF_CLKREQ_OVERRIDE			0x2b0
 #define PARF_DBI_BASE_ADDR_V2			0x350
 #define PARF_DBI_BASE_ADDR_V2_HI		0x354
 #define PARF_SLV_ADDR_SPACE_SIZE_V2		0x358
@@ -155,6 +158,10 @@
 
 /* PARF_BDF_TO_SID_CFG fields */
 #define BDF_TO_SID_BYPASS			BIT(0)
+
+/* PARF_CLKREQ_OVERRIDE register fields */
+#define PARF_CLKREQ_IN_ENABLE			BIT(1)
+#define PARF_CLKREQ_IN_VALUE			BIT(3)
 
 /* ELBI_SYS_CTRL register fields */
 #define ELBI_SYS_CTRL_LT_ENABLE			BIT(0)
@@ -281,6 +288,8 @@ struct qcom_pcie_port {
 	struct phy *phy;
 };
 
+struct qcom_pcie_drv_info;
+
 struct qcom_pcie {
 	struct dw_pcie *pci;
 	void __iomem *parf;			/* DT parf */
@@ -291,7 +300,9 @@ struct qcom_pcie {
 	const struct qcom_pcie_cfg *cfg;
 	struct dentry *debugfs;
 	struct list_head ports;
+	struct qcom_pcie_drv_info *drv;
 	bool suspended;
+	bool drv_suspended;
 	bool use_pm_opp;
 };
 
@@ -1871,6 +1882,384 @@ static int qcom_pcie_parse_legacy_binding(struct qcom_pcie *pcie)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_RPMSG)
+
+#define QCOM_PCIE_DRV_MAJOR_VERSION		1
+#define QCOM_PCIE_DRV_MINOR_VERSION		0
+#define QCOM_PCIE_DRV_SEQ_RESV			0xffff
+#define QCOM_PCIE_DRV_IPC_TIMEOUT_MS		250
+#define QCOM_PCIE_DRV_DEFAULT_L1SS_TO_US	100000
+#define QCOM_PCIE_DRV_MAX_RC			4
+
+#define QCOM_PCIE_DRV_CMD_ENABLE		0xc0000000
+#define QCOM_PCIE_DRV_CMD_DISABLE		0xc0000001
+
+#define QCOM_PCIE_DRV_MSG_ID_ACK		0xa
+#define QCOM_PCIE_DRV_MSG_ID_CMD		0xc
+
+struct qcom_pcie_drv_header {
+	u16 major_ver;
+	u16 minor_ver;
+	u16 msg_id;
+	u16 seq;
+	u16 reply_seq;
+	u16 payload_size;
+	u32 dev_id;
+	u8 reserved[8];
+} __packed;
+
+struct qcom_pcie_drv_tre {
+	u32 dword[4];
+} __packed;
+
+struct qcom_pcie_drv_msg {
+	struct qcom_pcie_drv_header hdr;
+	struct qcom_pcie_drv_tre pkt;
+} __packed;
+
+struct qcom_pcie_drv_info {
+	struct qcom_pcie_drv_msg drv_enable;
+	struct qcom_pcie_drv_msg drv_disable;
+	u32 dev_id;
+	u32 l1ss_timeout_us;
+	u16 seq;
+	u16 reply_seq;
+	u32 ack_status;
+	struct completion completion;
+};
+
+static struct rpmsg_device *qcom_pcie_drv_rpdev;
+static struct qcom_pcie *qcom_pcie_drv_rcs[QCOM_PCIE_DRV_MAX_RC];
+
+static bool qcom_pcie_drv_clk_is_suppressible(const char *id)
+{
+	return !strcmp(id, "ref") || !strcmp(id, "refgen") ||
+	       !strcmp(id, "tbu") || !strcmp(id, "ddrss_sf_tbu");
+}
+
+static void qcom_pcie_drv_probe_dt(struct qcom_pcie *pcie)
+{
+	struct device *dev = pcie->pci->dev;
+	struct device_node *np = dev->of_node;
+	struct qcom_pcie_drv_info *drv;
+	struct qcom_pcie_drv_msg *msg;
+	u32 dev_id;
+
+	BUILD_BUG_ON(sizeof(struct qcom_pcie_drv_header) != 24);
+	BUILD_BUG_ON(sizeof(struct qcom_pcie_drv_msg) != 40);
+
+	if (!of_property_read_bool(np, "qcom,drv-supported"))
+		return;
+
+	if (pcie->cfg->ops->deinit != qcom_pcie_deinit_2_7_0)
+		return;
+
+	if (of_property_read_u32(np, "qcom,drv-dev-id", &dev_id) ||
+	    dev_id >= QCOM_PCIE_DRV_MAX_RC) {
+		dev_warn(dev, "Invalid or missing qcom,drv-dev-id\n");
+		return;
+	}
+
+	drv = devm_kzalloc(dev, sizeof(*drv), GFP_KERNEL);
+	if (!drv)
+		return;
+
+	drv->dev_id = dev_id;
+	if (of_property_read_u32(np, "qcom,drv-l1ss-timeout-us",
+				 &drv->l1ss_timeout_us))
+		drv->l1ss_timeout_us = QCOM_PCIE_DRV_DEFAULT_L1SS_TO_US;
+
+	msg = &drv->drv_enable;
+	msg->hdr.major_ver = QCOM_PCIE_DRV_MAJOR_VERSION;
+	msg->hdr.minor_ver = QCOM_PCIE_DRV_MINOR_VERSION;
+	msg->hdr.msg_id = QCOM_PCIE_DRV_MSG_ID_CMD;
+	msg->hdr.payload_size = sizeof(msg->pkt);
+	msg->hdr.dev_id = dev_id;
+	msg->pkt.dword[0] = QCOM_PCIE_DRV_CMD_ENABLE;
+	msg->pkt.dword[1] = dev_id;
+	msg->pkt.dword[2] = drv->l1ss_timeout_us / 1000;
+
+	msg = &drv->drv_disable;
+	msg->hdr.major_ver = QCOM_PCIE_DRV_MAJOR_VERSION;
+	msg->hdr.minor_ver = QCOM_PCIE_DRV_MINOR_VERSION;
+	msg->hdr.msg_id = QCOM_PCIE_DRV_MSG_ID_CMD;
+	msg->hdr.payload_size = sizeof(msg->pkt);
+	msg->hdr.dev_id = dev_id;
+	msg->pkt.dword[0] = QCOM_PCIE_DRV_CMD_DISABLE;
+	msg->pkt.dword[1] = dev_id;
+
+	init_completion(&drv->completion);
+	pcie->drv = drv;
+	WRITE_ONCE(qcom_pcie_drv_rcs[dev_id], pcie);
+
+	dev_info(dev, "PCIe DRV configured (RC%u, L1SS timeout %u us)\n",
+		 dev_id, drv->l1ss_timeout_us);
+}
+
+static int qcom_pcie_drv_send_cmd(struct qcom_pcie *pcie,
+				  struct qcom_pcie_drv_msg *msg)
+{
+	struct rpmsg_device *rpdev = READ_ONCE(qcom_pcie_drv_rpdev);
+	struct qcom_pcie_drv_info *drv = pcie->drv;
+	struct device *dev = pcie->pci->dev;
+	unsigned long rem;
+	int ret;
+
+	if (!rpdev)
+		return -ENODEV;
+
+	reinit_completion(&drv->completion);
+	drv->ack_status = ~0U;
+	drv->reply_seq = drv->seq++;
+	if (unlikely(drv->seq == QCOM_PCIE_DRV_SEQ_RESV))
+		drv->seq = 0;
+	msg->hdr.seq = drv->reply_seq;
+
+	ret = rpmsg_trysend(rpdev->ept, msg, sizeof(*msg));
+	if (ret) {
+		dev_err(dev, "PCIe DRV RC%u: rpmsg_trysend failed: %d\n",
+			drv->dev_id, ret);
+		return ret;
+	}
+
+	rem = wait_for_completion_timeout(&drv->completion,
+					  msecs_to_jiffies(QCOM_PCIE_DRV_IPC_TIMEOUT_MS));
+	if (!rem) {
+		dev_err(dev, "PCIe DRV RC%u: IPC timeout (cmd 0x%x)\n",
+			drv->dev_id, msg->pkt.dword[0]);
+		return -ETIMEDOUT;
+	}
+
+	if (drv->ack_status) {
+		dev_err(dev, "PCIe DRV RC%u: IPC error status 0x%x (cmd 0x%x)\n",
+			drv->dev_id, drv->ack_status, msg->pkt.dword[0]);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int qcom_pcie_drv_suspend(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct device *dev = pcie->pci->dev;
+	struct qcom_pcie_port *port;
+	int i, ret;
+
+	if (!pcie->drv || !READ_ONCE(qcom_pcie_drv_rpdev))
+		return -ENODEV;
+
+	if (!dw_pcie_link_up(pcie->pci))
+		return -ENODEV;
+
+	ret = qcom_pcie_drv_send_cmd(pcie, &pcie->drv->drv_enable);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(pcie->pci->cfg_access_disabled, true);
+	smp_wmb();
+
+	for (i = res->num_clks - 1; i >= 0; i--) {
+		if (!qcom_pcie_drv_clk_is_suppressible(res->clks[i].id))
+			clk_disable_unprepare(res->clks[i].clk);
+	}
+
+	list_for_each_entry(port, &pcie->ports, list)
+		phy_set_mode_ext(port->phy, PHY_MODE_PCIE,
+				 PHY_MODE_PCIE_DRV_SUSPEND);
+
+	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
+
+	ret = icc_disable(pcie->icc_mem);
+	if (ret)
+		dev_err(dev, "PCIe DRV: failed to disable icc_mem: %d\n", ret);
+
+	ret = icc_disable(pcie->icc_cpu);
+	if (ret)
+		dev_err(dev, "PCIe DRV: failed to disable icc_cpu: %d\n", ret);
+
+	if (pcie->use_pm_opp)
+		dev_pm_opp_set_opp(dev, NULL);
+
+	pcie->drv_suspended = true;
+	dev_info_once(dev, "PCIe DRV L1.2 handoff active (RC%u)\n",
+		      pcie->drv->dev_id);
+
+	return 0;
+}
+
+static int qcom_pcie_drv_resume(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct device *dev = pcie->pci->dev;
+	struct qcom_pcie_port *port;
+	u32 val;
+	int i, ret;
+
+	if (pcie->use_pm_opp) {
+		ret = qcom_pcie_set_max_opp(dev);
+		if (ret) {
+			dev_err(dev, "PCIe DRV: failed to set max OPP: %d\n", ret);
+			return ret;
+		}
+	}
+
+	ret = icc_enable(pcie->icc_cpu);
+	if (ret) {
+		dev_err(dev, "PCIe DRV: failed to enable icc_cpu: %d\n", ret);
+		return ret;
+	}
+
+	ret = icc_enable(pcie->icc_mem);
+	if (ret) {
+		dev_err(dev, "PCIe DRV: failed to enable icc_mem: %d\n", ret);
+		goto err_icc_cpu;
+	}
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(res->supplies), res->supplies);
+	if (ret) {
+		dev_err(dev, "PCIe DRV: failed to enable supplies: %d\n", ret);
+		goto err_icc_mem;
+	}
+
+	list_for_each_entry(port, &pcie->ports, list) {
+		ret = phy_set_mode_ext(port->phy, PHY_MODE_PCIE,
+				       PHY_MODE_PCIE_DRV_RESUME);
+		if (ret) {
+			dev_err(dev, "PCIe DRV: failed to resume PHY: %d\n", ret);
+			goto err_phy;
+		}
+	}
+
+	for (i = 0; i < res->num_clks; i++) {
+		if (!qcom_pcie_drv_clk_is_suppressible(res->clks[i].id)) {
+			ret = clk_prepare_enable(res->clks[i].clk);
+			if (ret) {
+				dev_err(dev, "PCIe DRV: failed to enable clk %s: %d\n",
+					res->clks[i].id, ret);
+				goto err_clks;
+			}
+		}
+	}
+
+	if (READ_ONCE(qcom_pcie_drv_rpdev))
+		qcom_pcie_drv_send_cmd(pcie, &pcie->drv->drv_disable);
+
+	/* Always ungate CLKREQ# after DRV resume (matches downstream pci-msm) */
+	val = readl_relaxed(pcie->parf + PARF_CLKREQ_OVERRIDE);
+	val &= ~(PARF_CLKREQ_IN_ENABLE | PARF_CLKREQ_IN_VALUE);
+	writel_relaxed(val, pcie->parf + PARF_CLKREQ_OVERRIDE);
+
+	WRITE_ONCE(pcie->pci->cfg_access_disabled, false);
+	smp_wmb();
+	pcie->drv_suspended = false;
+
+	qcom_pcie_icc_opp_update(pcie);
+
+	return 0;
+
+err_clks:
+	while (--i >= 0) {
+		if (!qcom_pcie_drv_clk_is_suppressible(res->clks[i].id))
+			clk_disable_unprepare(res->clks[i].clk);
+	}
+err_phy:
+	list_for_each_entry(port, &pcie->ports, list)
+		phy_set_mode_ext(port->phy, PHY_MODE_PCIE,
+				 PHY_MODE_PCIE_DRV_SUSPEND);
+	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
+err_icc_mem:
+	icc_disable(pcie->icc_mem);
+err_icc_cpu:
+	icc_disable(pcie->icc_cpu);
+
+	return ret;
+}
+
+static int qcom_pcie_drv_rpmsg_cb(struct rpmsg_device *rpdev, void *data,
+				  int len, void *priv, u32 src)
+{
+	while (len > 0) {
+		struct qcom_pcie_drv_header *hdr;
+		struct qcom_pcie *pcie;
+		struct qcom_pcie_drv_info *drv;
+		u32 status;
+
+		if (len < sizeof(*hdr))
+			return -EINVAL;
+
+		hdr = data;
+		data += sizeof(*hdr);
+		len -= sizeof(*hdr);
+
+		if (hdr->dev_id >= QCOM_PCIE_DRV_MAX_RC)
+			return -EINVAL;
+
+		pcie = READ_ONCE(qcom_pcie_drv_rcs[hdr->dev_id]);
+		if (!pcie || !pcie->drv)
+			return -ENODEV;
+		drv = pcie->drv;
+
+		if (hdr->msg_id != QCOM_PCIE_DRV_MSG_ID_ACK ||
+		    hdr->payload_size != sizeof(status) ||
+		    len < sizeof(status))
+			return -EINVAL;
+
+		memcpy(&status, data, sizeof(status));
+		data += sizeof(status);
+		len -= sizeof(status);
+
+		if (hdr->reply_seq != drv->reply_seq) {
+			dev_warn(&rpdev->dev,
+				 "PCIe DRV RC%u: unexpected reply_seq %u (expected %u)\n",
+				 drv->dev_id, hdr->reply_seq, drv->reply_seq);
+			return -EINVAL;
+		}
+
+		drv->ack_status = status;
+		complete(&drv->completion);
+	}
+
+	return 0;
+}
+
+static int qcom_pcie_drv_rpmsg_probe(struct rpmsg_device *rpdev)
+{
+	WRITE_ONCE(qcom_pcie_drv_rpdev, rpdev);
+	dev_info(&rpdev->dev, "PCIe DRV RPMSG channel connected\n");
+
+	return 0;
+}
+
+static void qcom_pcie_drv_rpmsg_remove(struct rpmsg_device *rpdev)
+{
+	WRITE_ONCE(qcom_pcie_drv_rpdev, NULL);
+	dev_info(&rpdev->dev, "PCIe DRV RPMSG channel disconnected\n");
+}
+
+static const struct rpmsg_device_id qcom_pcie_drv_rpmsg_id_table[] = {
+	{ .name = "pcie_drv" },
+	{ },
+};
+
+static struct rpmsg_driver qcom_pcie_drv_rpmsg_driver = {
+	.id_table = qcom_pcie_drv_rpmsg_id_table,
+	.probe = qcom_pcie_drv_rpmsg_probe,
+	.remove = qcom_pcie_drv_rpmsg_remove,
+	.callback = qcom_pcie_drv_rpmsg_cb,
+	.drv = {
+		.name = "qcom-pcie-drv",
+	},
+};
+
+#else /* !CONFIG_RPMSG */
+
+static inline void qcom_pcie_drv_probe_dt(struct qcom_pcie *pcie) { }
+static inline int qcom_pcie_drv_suspend(struct qcom_pcie *pcie) { return -ENODEV; }
+static inline int qcom_pcie_drv_resume(struct qcom_pcie *pcie) { return -ENODEV; }
+
+#endif /* CONFIG_RPMSG */
+
 static int qcom_pcie_probe(struct platform_device *pdev)
 {
 	const struct qcom_pcie_cfg *pcie_cfg;
@@ -2027,6 +2416,8 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 
 	qcom_pcie_icc_opp_update(pcie);
 
+	qcom_pcie_drv_probe_dt(pcie);
+
 	if (pcie->mhi)
 		qcom_pcie_init_debugfs(pcie);
 
@@ -2051,6 +2442,9 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
+		return 0;
+
+	if (!qcom_pcie_drv_suspend(pcie))
 		return 0;
 
 	/*
@@ -2114,6 +2508,9 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
 		return 0;
+
+	if (pcie->drv_suspended)
+		return qcom_pcie_drv_resume(pcie);
 
 	if (pm_suspend_target_state != PM_SUSPEND_MEM) {
 		if (pcie->use_pm_opp) {
@@ -2203,4 +2600,21 @@ static struct platform_driver qcom_pcie_driver = {
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
-builtin_platform_driver(qcom_pcie_driver);
+static int __init qcom_pcie_init(void)
+{
+	int ret;
+
+	ret = platform_driver_register(&qcom_pcie_driver);
+	if (ret)
+		return ret;
+
+#if IS_ENABLED(CONFIG_RPMSG)
+	ret = register_rpmsg_driver(&qcom_pcie_drv_rpmsg_driver);
+	if (ret)
+		pr_warn("qcom-pcie: failed to register pcie_drv rpmsg driver: %d\n",
+			ret);
+#endif
+
+	return 0;
+}
+device_initcall(qcom_pcie_init);
