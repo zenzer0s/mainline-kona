@@ -1925,6 +1925,7 @@ struct qcom_pcie_drv_info {
 	u16 seq;
 	u16 reply_seq;
 	u32 ack_status;
+	bool logged;
 	struct completion completion;
 };
 
@@ -2082,8 +2083,11 @@ static int qcom_pcie_drv_suspend(struct qcom_pcie *pcie)
 		dev_pm_opp_set_opp(dev, NULL);
 
 	pcie->drv_suspended = true;
-	dev_info_once(dev, "PCIe DRV L1.2 handoff active (RC%u)\n",
-		      pcie->drv->dev_id);
+	if (!pcie->drv->logged) {
+		pcie->drv->logged = true;
+		dev_info(dev, "PCIe DRV L1.2 handoff active (RC%u)\n",
+			 pcie->drv->dev_id);
+	}
 
 	return 0;
 }
