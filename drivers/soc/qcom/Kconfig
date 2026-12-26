@@ -322,6 +322,15 @@ config QCOM_OPLUS_SENSOR_DEVINFO
 	  "oplus,sensor-devinfo" node so OPlus/OnePlus SLPI firmware can
 	  discover and probe board sensors (BMI260, AKM0991X, STK33502, etc.).
 
+config QCOM_MSM_PERFORMANCE_MAINLINE
+	bool "Mainline freq_qos bridge for QTI msm_performance"
+	depends on CPU_FREQ
+	help
+	  Exposes /sys/module/msm_performance/parameters/cpu_{min,max}_freq
+	  backed by standard mainline cpufreq freq_qos requests so QTI
+	  perf-hal (perf2-service) can apply CPU cluster frequency boosts
+	  without downstream scheduler or cpuidle hooks.
+
 endmenu
 
 config QCOM_UBWC_CONFIG
