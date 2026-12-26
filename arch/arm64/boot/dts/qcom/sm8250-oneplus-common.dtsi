@@ -834,6 +834,9 @@
 
 &pcie0 {
 	vdda-supply = <&vreg_l9a_1p2>;
+	qcom,drv-supported;
+	qcom,drv-dev-id = <0>;
+	qcom,drv-l1ss-timeout-us = <10000>;
 
 	status = "okay";
 };
@@ -863,6 +866,8 @@
 
 &pcie2 {
 	vdda-supply = <&vreg_l9a_1p2>;
+	qcom,drv-supported;
+	qcom,drv-dev-id = <2>;
 
 	status = "okay";
 };
