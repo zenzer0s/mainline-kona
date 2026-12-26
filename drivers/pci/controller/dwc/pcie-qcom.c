@@ -34,6 +34,7 @@
 #include <linux/reset.h>
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/pcie-qcom.h>
 #include <linux/types.h>
 #include <linux/units.h>
 
@@ -58,6 +59,10 @@
 #define PARF_Q2A_FLUSH				0x1ac
 #define PARF_LTSSM				0x1b0
 #define PARF_SLV_DBI_ELBI			0x1b4
+#define PARF_PM_STTS				0x24
+#define PARF_PM_STTS_L23_READY			BIT(5)
+#define PARF_INT_ALL_CLEAR			0x228
+#define PARF_INT_ALL_MASK			0x22c
 #define PARF_SID_OFFSET				0x234
 #define PARF_BDF_TRANSLATE_CFG			0x24c
 #define PARF_CLKREQ_OVERRIDE			0x2b0
@@ -165,6 +170,7 @@
 
 /* ELBI_SYS_CTRL register fields */
 #define ELBI_SYS_CTRL_LT_ENABLE			BIT(0)
+#define ELBI_SYS_CTRL_PME_TURNOFF_MSG		BIT(4)
 
 /* AXI_MSTR_RESP_COMP_CTRL0 register fields */
 #define CFG_REMOTE_RD_REQ_BRIDGE_SIZE_2K	0x4
@@ -1063,12 +1069,11 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
 	val &= ~MAC_PHY_POWERDOWN_IN_P2_D_MUX_EN;
 	if (of_device_is_compatible(dev->of_node, "qcom,pcie-sm8250")) {
 		/*
-		 * Match SM8250 L1SS PARF_SYS_CTRL configuration (0x3656):
-		 * clear BIT(3) so AUX clock and core clock are synchronous for
-		 * L1SS, and set L1_CLK_RMV_DIS | CORE_CLK_CGC_DIS.
+		 * Match SM8250 (kona) pci-msm PARF_SYS_CTRL configuration (0x365E):
+		 * BIT(3) remains set when aux_clk_sync is true, plus
+		 * L1_CLK_RMV_DIS | CORE_CLK_CGC_DIS.
 		 */
-		val &= ~BIT(3);
-		val |= L1_CLK_RMV_DIS | CORE_CLK_CGC_DIS;
+		val |= BIT(3) | L1_CLK_RMV_DIS | CORE_CLK_CGC_DIS;
 	}
 	writel(val, pcie->parf + PARF_SYS_CTRL);
 
@@ -1080,6 +1085,16 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
 	val = readl(pcie->parf + PARF_PM_CTRL);
 	val &= ~REQ_NOT_ENTR_L1;
 	writel(val, pcie->parf + PARF_PM_CTRL);
+
+	if (of_device_is_compatible(dev->of_node, "qcom,pcie-sm8250")) {
+		/*
+		 * Match SM8250 (kona) pci-msm PARF_INT_ALL_MASK (0x7f80d202):
+		 * unmask MSI_0..7 + error/link-down/L1SS-timeout events, mask
+		 * PARF_INT_ALL_LTR (BIT(5)), and clear pending status bits.
+		 */
+		writel(0x7f80d202, pcie->parf + PARF_INT_ALL_MASK);
+		writel(0xffffffff, pcie->parf + PARF_INT_ALL_CLEAR);
+	}
 
 	pci->l1ss_support = true;
 
@@ -2637,6 +2652,160 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 
 	return 0;
 }
+
+/*
+ * Perform a full D3cold link cycle (D3hot -> PME_Turn_Off/L23 -> PERST# LOW +
+ * PHY/clock power-off -> full RC/PHY re-init + PERST# HIGH + link retrain ->
+ * restore PCI config & ASPM/L1SS).
+ *
+ * Required on SM8250 + SDX55 after AMSS Mission Mode entry (matching downstream
+ * mhi_qcom.c mhi_force_suspend() on MHI_CB_EE_MISSION_MODE) so SDX55 firmware
+ * runs pcie_enable_endpoint(), loads mission-mode PCIe PHY settings, and clears
+ * its internal PARF_PM_CTRL[5] (REQ_NOT_ENTR_L1).
+ */
+int qcom_pcie_d3cold_cycle(struct pci_dev *pdev)
+{
+	struct pci_dev *rp;
+	struct dw_pcie_rp *pp;
+	struct dw_pcie *pci;
+	struct qcom_pcie *pcie;
+	u32 val = 0, id = 0xffffffff;
+	u16 devctl2 = 0;
+	pci_dev_flags_t saved_flags;
+	int ret, l23_ret = -ENODEV, i;
+
+	rp = pcie_find_root_port(pdev);
+	if (!rp || !rp->bus || !rp->bus->sysdata)
+		return -ENODEV;
+
+	pp = rp->bus->sysdata;
+	pci = to_dw_pcie_from_pp(pp);
+	pcie = to_qcom_pcie(pci);
+
+	pci_clear_master(pdev);
+	ret = pci_save_state(pdev);
+	if (ret)
+		return ret;
+	ret = pci_save_state(rp);
+	if (ret)
+		return ret;
+
+	/*
+	 * Clear LTR_EN on EP before writing D3hot so SDX55's D-state ISR
+	 * (pcie_core_send_ltr(0)) returns immediately instead of busy-polling
+	 * up to 10 ms before notifying mhi_sm to set READY_ENTR_L23.
+	 * pci_restore_state() restores LTR_EN on resume.
+	 */
+	pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &devctl2);
+	if (devctl2 & PCI_EXP_DEVCTL2_LTR_EN)
+		pcie_capability_write_word(pdev, PCI_EXP_DEVCTL2,
+					   devctl2 & ~PCI_EXP_DEVCTL2_LTR_EN);
+
+	pci_disable_device(pdev);
+	/*
+	 * Temporarily clear PCI_DEV_FLAGS_NO_D3 so this one-shot link cycle
+	 * transitions the endpoint into D3hot before PME_Turn_Off.
+	 */
+	saved_flags = pdev->dev_flags;
+	pdev->dev_flags &= ~PCI_DEV_FLAGS_NO_D3;
+	pci_set_power_state(pdev, PCI_D3hot);
+	/* Wait for SDX55's D3hot ISR + mhi_sm to assert READY_ENTR_L23. */
+	msleep(50);
+
+	WRITE_ONCE(pci->cfg_access_disabled, true);
+	smp_wmb();
+
+	if (pci->elbi_base) {
+		writel_relaxed(ELBI_SYS_CTRL_PME_TURNOFF_MSG,
+			       pci->elbi_base + ELBI_SYS_CTRL);
+		wmb();
+		l23_ret = readl_poll_timeout(pcie->parf + PARF_PM_STTS, val,
+					     val & PARF_PM_STTS_L23_READY,
+					     10000, 200000);
+	}
+
+	if (l23_ret) {
+		/*
+		 * Never drop PERST# if L23_Ready was not acknowledged: doing so
+		 * on a live link triggers PCIE_LINK_DOWN -> SYSERR on SDX55.
+		 */
+		dev_err(pci->dev,
+			"D3cold link cycle aborted: L23_Ready timeout (PM_STTS=0x%08x)\n",
+			val);
+		WRITE_ONCE(pci->cfg_access_disabled, false);
+		smp_wmb();
+		pci_set_power_state(pdev, PCI_D0);
+		pdev->dev_flags = saved_flags;
+		pci_restore_state(pdev);
+		ret = pci_enable_device(pdev);
+		if (ret)
+			dev_err(pci->dev, "D3cold abort re-enable failed: %d\n", ret);
+		pci_set_master(pdev);
+		return l23_ret;
+	}
+
+	qcom_pcie_host_deinit(pp);
+	msleep(50);
+
+	ret = qcom_pcie_host_init(pp);
+	if (ret) {
+		dev_err(pci->dev, "D3cold cycle host_init failed: %d\n", ret);
+		WRITE_ONCE(pci->cfg_access_disabled, false);
+		smp_wmb();
+		return ret;
+	}
+
+	ret = dw_pcie_setup_rc(pp);
+	if (ret)
+		dev_warn(pci->dev, "D3cold cycle setup_rc returned %d\n", ret);
+
+	ret = dw_pcie_start_link(pci);
+	if (ret)
+		dev_warn(pci->dev, "D3cold cycle start_link returned %d\n", ret);
+
+	/*
+	 * Re-enable config/DBI access before polling dw_pcie_link_up(), since
+	 * qcom_pcie_link_up() returns false whenever cfg_access_disabled is set.
+	 */
+	WRITE_ONCE(pci->cfg_access_disabled, false);
+	smp_wmb();
+
+	ret = -ETIMEDOUT;
+	for (i = 0; i < 200; i++) {
+		if (dw_pcie_link_up(pci)) {
+			ret = 0;
+			break;
+		}
+		usleep_range(5000, 6000);
+	}
+	if (ret)
+		dev_err(pci->dev, "D3cold cycle link up timed out (LTSSM=0x%08x)\n",
+			readl_relaxed(pcie->parf + PARF_LTSSM));
+
+	for (i = 0; i < 200; i++) {
+		pci_read_config_dword(pdev, PCI_VENDOR_ID, &id);
+		if (id != 0xffffffff && id != 0)
+			break;
+		usleep_range(1000, 1500);
+	}
+
+	pci_restore_state(rp);
+	pci_set_power_state(pdev, PCI_D0);
+	pdev->dev_flags = saved_flags;
+	pci_restore_state(pdev);
+	ret = pci_enable_device(pdev);
+	if (ret)
+		dev_err(pci->dev, "D3cold cycle pci_enable_device failed: %d\n", ret);
+	pci_set_master(pdev);
+
+	pci_enable_link_state(pdev, PCIE_LINK_STATE_ALL);
+	qcom_pcie_icc_opp_update(pcie);
+
+	dev_info(pci->dev, "D3cold link cycle complete (id=0x%08x)\n", id);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_pcie_d3cold_cycle);
 
 static const struct of_device_id qcom_pcie_match[] = {
 	{ .compatible = "qcom,pcie-apq8064", .data = &cfg_2_1_0 },
