@@ -921,4 +921,57 @@
 	status = "disabled";
 };
 
+/*
+ * Undervolt and rework Adreno 650 GPU frequency steps (150-670 MHz),
+ * ported from oplus-kona/android_kernel_oneplus_sm8250 commit 569dad0de1dc.
+ */
+&gpu_opp_table {
+	/delete-node/ opp-525000000;
+	/delete-node/ opp-490000000;
+	/delete-node/ opp-441600000;
+	/delete-node/ opp-305000000;
+
+	opp-670000000 {
+		opp-hz = /bits/ 64 <670000000>;
+		opp-level = <225>;
+		opp-supported-hw = <0xf>;
+	};
+
+	opp-587000000 {
+		opp-hz = /bits/ 64 <587000000>;
+		opp-level = <129>;
+		opp-supported-hw = <0xf>;
+	};
+
+	opp-510000000 {
+		opp-hz = /bits/ 64 <510000000>;
+		opp-level = <66>;
+		opp-supported-hw = <0xf>;
+	};
+
+	opp-400000000 {
+		opp-hz = /bits/ 64 <400000000>;
+		opp-level = <1>;
+		opp-supported-hw = <0xf>;
+	};
+
+	opp-330000000 {
+		opp-hz = /bits/ 64 <330000000>;
+		opp-level = <1>;
+		opp-supported-hw = <0xf>;
+	};
+
+	opp-205000000 {
+		opp-hz = /bits/ 64 <205000000>;
+		opp-level = <1>;
+		opp-supported-hw = <0xf>;
+	};
+
+	opp-150000000 {
+		opp-hz = /bits/ 64 <150000000>;
+		opp-level = <1>;
+		opp-supported-hw = <0xf>;
+	};
+};
+
 #include "sm8250-oneplus-kebab-camera.dtsi"
