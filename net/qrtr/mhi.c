@@ -170,11 +170,15 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	enum mhi_state state;
 
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
 	/*
-	 * If the device is in suspend state, then no need for the
-	 * client driver to unprepare the channels.
+	 * If MHI is already in host-side M3 (including fast suspend for
+	 * ADSP pcie_drv L1.2 handoff), keep channels prepared and avoid an
+	 * unnecessary BAR0 read.
 	 */
+	if (mhi_dev->mhi_cntrl->dev_state == MHI_STATE_M3)
+		return 0;
+
+	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
 	if (state == MHI_STATE_M3)
 		return 0;
 

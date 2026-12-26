@@ -2301,14 +2301,15 @@ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 		if (test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
 		    mhi_cntrl->ee == MHI_EE_AMSS) {
 			/*
-			 * Enter MHI M3 while staying in PCIe D0 so SDX55
-			 * releases its L0 hold and lets PCIe2 enter L1.2 for
-			 * ADSP pcie_drv handoff without triggering D3hot.
+			 * Use fast suspend (host-side MHI_PM_M3 without writing
+			 * MHICTRL=M3) while staying in PCIe D0, matching
+			 * downstream mhi_qcom's MHI_FAST_LINK_OFF for ADSP
+			 * pcie_drv L1.2 handoff.
 			 */
-			err = mhi_pm_suspend(mhi_cntrl);
+			err = mhi_pm_fast_suspend(mhi_cntrl);
 			if (err) {
 				dev_err(&pdev->dev,
-					"failed to enter M3 in D0: %d\n", err);
+					"failed to fast-suspend in D0: %d\n", err);
 				if (!pdev->is_virtfn) {
 					unsigned long period = mhi_pdev->poll_irqs ?
 							       30 * HZ : HEALTH_CHECK_PERIOD;
@@ -2358,10 +2359,10 @@ static int __maybe_unused mhi_pci_resume(struct device *dev)
 		mhi_pdev->wake_irq_mask = 0;
 
 		if (test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status)) {
-			ret = mhi_pm_resume(mhi_cntrl);
+			ret = mhi_pm_fast_resume(mhi_cntrl);
 			if (ret) {
 				dev_err(&pdev->dev,
-					"failed to resume from M3 in D0: %d\n", ret);
+					"failed to fast-resume in D0: %d\n", ret);
 				queue_work(system_long_wq, &mhi_pdev->recovery_work);
 			}
 		}

@@ -701,6 +701,18 @@ int mhi_pm_resume(struct mhi_controller *mhi_cntrl);
 int mhi_pm_resume_force(struct mhi_controller *mhi_cntrl);
 
 /**
+ * mhi_pm_fast_suspend - Suspend host MHI state without writing MHICTRL=M3
+ * @mhi_cntrl: MHI controller
+ */
+int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl);
+
+/**
+ * mhi_pm_fast_resume - Resume host MHI state from fast suspend
+ * @mhi_cntrl: MHI controller
+ */
+int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl);
+
+/**
  * mhi_download_rddm_image - Download ramdump image from device for
  *                           debugging purpose.
  * @mhi_cntrl: MHI controller
