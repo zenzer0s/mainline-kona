@@ -926,6 +926,10 @@
  * with DDR8 peak bandwidth votes for GMU HFI bus scaling (ported from 4.19
  * kona-v2-gpu.dtsi / oplus-kona commit 569dad0de1dc).
  */
+&gmu {
+	qcom,qmp = <&aoss_qmp>;
+};
+
 &gpu {
 	interconnects = <&gem_noc MASTER_GRAPHICS_3D QCOM_ICC_TAG_ALWAYS
 			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
@@ -942,6 +946,7 @@
 		opp-hz = /bits/ 64 <670000000>;
 		opp-level = <225>;
 		opp-peak-kBps = <10687500>;
+		qcom,opp-acd-level = <0x802b5ffd>;
 		opp-supported-hw = <0xf>;
 	};
 
@@ -949,6 +954,7 @@
 		opp-hz = /bits/ 64 <587000000>;
 		opp-level = <129>;
 		opp-peak-kBps = <10687500>;
+		qcom,opp-acd-level = <0x802b5ffd>;
 		opp-supported-hw = <0xf>;
 	};
 
@@ -956,6 +962,7 @@
 		opp-hz = /bits/ 64 <510000000>;
 		opp-level = <66>;
 		opp-peak-kBps = <6074218>;
+		qcom,opp-acd-level = <0x802b5ffd>;
 		opp-supported-hw = <0xf>;
 	};
 
@@ -963,6 +970,7 @@
 		opp-hz = /bits/ 64 <400000000>;
 		opp-level = <1>;
 		opp-peak-kBps = <6074218>;
+		qcom,opp-acd-level = <0xa02b5ffd>;
 		opp-supported-hw = <0xf>;
 	};
 
@@ -970,6 +978,7 @@
 		opp-hz = /bits/ 64 <330000000>;
 		opp-level = <1>;
 		opp-peak-kBps = <1761718>;
+		qcom,opp-acd-level = <0xa02b5ffd>;
 		opp-supported-hw = <0xf>;
 	};
 
