@@ -2065,12 +2065,22 @@ static int qcom_pcie_drv_send_cmd(struct qcom_pcie *pcie,
 	return 0;
 }
 
+static void qcom_pcie_drv_set_refgen_bw(struct qcom_pcie *pcie, bool high)
+{
+	struct qcom_pcie_port *port;
+	int submode = high ? PHY_MODE_PCIE_DRV_BW_HIGH :
+			     PHY_MODE_PCIE_DRV_BW_LOW;
+
+	list_for_each_entry(port, &pcie->ports, list)
+		phy_set_mode_ext(port->phy, PHY_MODE_PCIE, submode);
+}
+
 static int qcom_pcie_drv_set_link_speed(struct qcom_pcie *pcie, u16 target_speed)
 {
 	struct dw_pcie *pci = pcie->pci;
 	struct device *dev = pci->dev;
 	u16 exp_cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
-	u16 lnksta, lnkctl, lnkctl2, cur_speed;
+	u16 lnksta, lnkctl, lnkctl2, cur_speed, aspm_l1;
 	u32 val;
 	int i, ret = 0;
 
@@ -2082,36 +2092,63 @@ static int qcom_pcie_drv_set_link_speed(struct qcom_pcie *pcie, u16 target_speed
 	if (cur_speed == target_speed)
 		return 0;
 
-	/* Hold link in L0 via PARF_PM_CTRL (matches downstream msm_pcie_prevent_l1) */
+	/*
+	 * Prevent L1 (matching downstream msm_pcie_prevent_l1): clear ASPM L1,
+	 * assert REQ_NOT_ENTR_L1, and confirm LTSSM reaches L0 (0x11) before
+	 * triggering a link retrain.
+	 */
+	lnkctl = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKCTL);
+	aspm_l1 = lnkctl & PCI_EXP_LNKCTL_ASPM_L1;
+	if (aspm_l1)
+		dw_pcie_writew_dbi(pci, exp_cap + PCI_EXP_LNKCTL,
+				   lnkctl & ~PCI_EXP_LNKCTL_ASPM_L1);
+
 	val = readl(pcie->parf + PARF_PM_CTRL);
 	val |= REQ_NOT_ENTR_L1;
 	writel(val, pcie->parf + PARF_PM_CTRL);
 
-	for (i = 0; i < 50; i++) {
+	for (i = 0; i < 1000; i++) {
 		if ((readl_relaxed(pcie->parf + PARF_LTSSM) & 0x3f) == 0x11)
 			break;
 		udelay(100);
 	}
+	if (i == 1000) {
+		dev_warn(dev, "PCIe DRV RC%u: timed out waiting for L0 before Gen%u->Gen%u (LTSSM=0x%08x)\n",
+			 pcie->drv->dev_id, cur_speed, target_speed,
+			 readl_relaxed(pcie->parf + PARF_LTSSM));
+		ret = -ETIMEDOUT;
+		goto allow_l1;
+	}
+
+	/*
+	 * Match downstream msm_pcie_set_link_bandwidth(): when scaling UP
+	 * (Gen1 -> Gen3), raise refgen to 100 MHz while the link is held in L0
+	 * before initiating retrain.
+	 */
+	if (target_speed > cur_speed)
+		qcom_pcie_drv_set_refgen_bw(pcie, true);
 
 	lnkctl2 = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKCTL2);
 	lnkctl2 = (lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | target_speed;
 	dw_pcie_writew_dbi(pci, exp_cap + PCI_EXP_LNKCTL2, lnkctl2);
 
+	/*
+	 * Clear stale LBMS (RW1C), initiate retrain, and wait for LBMS to
+	 * assert with LT clear (matching downstream msm_pcie_link_retrain).
+	 */
+	dw_pcie_writew_dbi(pci, exp_cap + PCI_EXP_LNKSTA, PCI_EXP_LNKSTA_LBMS);
+
 	lnkctl = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKCTL);
 	dw_pcie_writew_dbi(pci, exp_cap + PCI_EXP_LNKCTL,
 			   lnkctl | PCI_EXP_LNKCTL_RL);
 
-	for (i = 0; i < 100; i++) {
+	for (i = 0; i < 1000; i++) {
 		lnksta = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKSTA);
-		if (!(lnksta & PCI_EXP_LNKSTA_LT))
+		if ((lnksta & PCI_EXP_LNKSTA_LBMS) &&
+		    !(lnksta & PCI_EXP_LNKSTA_LT))
 			break;
-		udelay(500);
+		udelay(100);
 	}
-
-	/* Allow L1 again (matches downstream msm_pcie_allow_l1) */
-	val = readl(pcie->parf + PARF_PM_CTRL);
-	val &= ~REQ_NOT_ENTR_L1;
-	writel(val, pcie->parf + PARF_PM_CTRL);
 
 	lnksta = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKSTA);
 	if ((lnksta & PCI_EXP_LNKSTA_CLS) != target_speed) {
@@ -2119,9 +2156,24 @@ static int qcom_pcie_drv_set_link_speed(struct qcom_pcie *pcie, u16 target_speed
 			 pcie->drv->dev_id, cur_speed, target_speed,
 			 lnksta & PCI_EXP_LNKSTA_CLS, lnksta);
 		ret = -EIO;
-	} else {
-		dev_info(dev, "PCIe DRV RC%u: switched link Gen%u->Gen%u\n",
-			 pcie->drv->dev_id, cur_speed, target_speed);
+	} else if (target_speed < cur_speed) {
+		/*
+		 * Match downstream msm_pcie_set_link_bandwidth(): once the
+		 * link is downshifted to Gen1 in L0, drop refgen to 19.2 MHz
+		 * (bi_tcxo_ao) before allowing L1.2 and DRV handoff.
+		 */
+		qcom_pcie_drv_set_refgen_bw(pcie, false);
+	}
+
+allow_l1:
+	val = readl(pcie->parf + PARF_PM_CTRL);
+	val &= ~REQ_NOT_ENTR_L1;
+	writel(val, pcie->parf + PARF_PM_CTRL);
+
+	if (aspm_l1) {
+		lnkctl = dw_pcie_readw_dbi(pci, exp_cap + PCI_EXP_LNKCTL);
+		dw_pcie_writew_dbi(pci, exp_cap + PCI_EXP_LNKCTL,
+				   lnkctl | PCI_EXP_LNKCTL_ASPM_L1);
 	}
 
 	return ret;
@@ -2141,6 +2193,13 @@ static int qcom_pcie_drv_suspend(struct qcom_pcie *pcie)
 	if (!dw_pcie_link_up(pcie->pci))
 		return -ENODEV;
 
+	/*
+	 * Downstream kona (mhi_arch_drv_suspend) downshifts RC2 from Gen3 to
+	 * Gen1 before DRV handoff because Gen3 requires refgen=100 MHz (gpll0)
+	 * while DRV suspend drops refgen to 19.2 MHz (bi_tcxo_ao). Abort DRV
+	 * suspend with -EBUSY if the downshift fails rather than dropping
+	 * refgen on an active Gen3 link.
+	 */
 	pcie->drv->saved_link_speed = 0;
 	if (exp_cap && pcie->drv->dev_id == 2) {
 		u16 cur_speed = dw_pcie_readw_dbi(pcie->pci,
@@ -2148,15 +2207,23 @@ static int qcom_pcie_drv_suspend(struct qcom_pcie *pcie)
 				PCI_EXP_LNKSTA_CLS;
 
 		if (cur_speed > PCI_EXP_LNKSTA_CLS_2_5GB) {
-			if (!qcom_pcie_drv_set_link_speed(pcie,
-							  PCI_EXP_LNKSTA_CLS_2_5GB))
-				pcie->drv->saved_link_speed = cur_speed;
-			mdelay(20);
+			ret = qcom_pcie_drv_set_link_speed(pcie,
+							   PCI_EXP_LNKSTA_CLS_2_5GB);
+			if (ret)
+				return -EBUSY;
+			pcie->drv->saved_link_speed = cur_speed;
 		}
 	}
+
 	ret = qcom_pcie_drv_send_cmd(pcie, &pcie->drv->drv_enable);
-	if (ret)
+	if (ret) {
+		if (pcie->drv->saved_link_speed) {
+			qcom_pcie_drv_set_link_speed(pcie,
+						     pcie->drv->saved_link_speed);
+			pcie->drv->saved_link_speed = 0;
+		}
 		return ret;
+	}
 
 	WRITE_ONCE(pcie->pci->cfg_access_disabled, true);
 	smp_wmb();
@@ -2554,8 +2621,11 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (!pcie)
 		return 0;
 
-	if (!qcom_pcie_drv_suspend(pcie))
+	ret = qcom_pcie_drv_suspend(pcie);
+	if (!ret)
 		return 0;
+	if (ret == -EBUSY)
+		return ret;
 
 	/*
 	 * Set minimum bandwidth required to keep data path functional during
