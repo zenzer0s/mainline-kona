@@ -3171,6 +3171,7 @@ struct qmp_pcie {
 
 	struct phy *phy;
 	int mode;
+	bool drv_suspended;
 
 	struct clk_fixed_rate pipe_clk_fixed;
 	struct clk_fixed_rate aux_clk_fixed;
@@ -4695,9 +4696,75 @@ static int qmp_pcie_enable(struct phy *phy)
 	return ret;
 }
 
+static bool qmp_pcie_clk_is_suppressible(const char *id)
+{
+	return !strcmp(id, "ref") || !strcmp(id, "refgen");
+}
+
+static int qmp_pcie_drv_suspend(struct qmp_pcie *qmp)
+{
+	int i;
+
+	if (qmp->drv_suspended)
+		return 0;
+
+	clk_bulk_disable_unprepare(qmp->num_pipe_clks, qmp->pipe_clks);
+
+	for (i = ARRAY_SIZE(qmp_pciephy_clk_l) - 1; i >= 0; i--) {
+		if (!qmp_pcie_clk_is_suppressible(qmp->clks[i].id))
+			clk_disable_unprepare(qmp->clks[i].clk);
+	}
+
+	regulator_bulk_disable(qmp->cfg->num_vregs, qmp->vregs);
+	qmp->drv_suspended = true;
+
+	return 0;
+}
+
+static int qmp_pcie_drv_resume(struct qmp_pcie *qmp)
+{
+	int i, ret;
+
+	if (!qmp->drv_suspended)
+		return 0;
+
+	ret = regulator_bulk_enable(qmp->cfg->num_vregs, qmp->vregs);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(qmp_pciephy_clk_l); i++) {
+		if (!qmp_pcie_clk_is_suppressible(qmp->clks[i].id)) {
+			ret = clk_prepare_enable(qmp->clks[i].clk);
+			if (ret)
+				goto err_clks;
+		}
+	}
+
+	ret = clk_bulk_prepare_enable(qmp->num_pipe_clks, qmp->pipe_clks);
+	if (ret)
+		goto err_clks;
+
+	qmp->drv_suspended = false;
+
+	return 0;
+
+err_clks:
+	while (--i >= 0) {
+		if (!qmp_pcie_clk_is_suppressible(qmp->clks[i].id))
+			clk_disable_unprepare(qmp->clks[i].clk);
+	}
+	regulator_bulk_disable(qmp->cfg->num_vregs, qmp->vregs);
+
+	return ret;
+}
+
 static int qmp_pcie_disable(struct phy *phy)
 {
+	struct qmp_pcie *qmp = phy_get_drvdata(phy);
 	int ret;
+
+	if (qmp->drv_suspended)
+		qmp_pcie_drv_resume(qmp);
 
 	ret = qmp_pcie_power_off(phy);
 	if (ret)
@@ -4715,6 +4782,10 @@ static int qmp_pcie_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	case PHY_MODE_PCIE_EP:
 		qmp->mode = submode;
 		break;
+	case PHY_MODE_PCIE_DRV_SUSPEND:
+		return qmp_pcie_drv_suspend(qmp);
+	case PHY_MODE_PCIE_DRV_RESUME:
+		return qmp_pcie_drv_resume(qmp);
 	default:
 		dev_err(&phy->dev, "Unsupported submode %d\n", submode);
 		return -EINVAL;
