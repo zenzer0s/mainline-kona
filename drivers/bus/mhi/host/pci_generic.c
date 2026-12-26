@@ -19,6 +19,7 @@
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/timer.h>
+#include <linux/soc/qcom/pcie-qcom.h>
 #include <linux/workqueue.h>
 
 #define MHI_PCI_DEFAULT_BAR_NUM 0
@@ -1448,6 +1449,8 @@ static void mhi_pci_write_reg(struct mhi_controller *mhi_cntrl,
 	writel(val, addr);
 }
 
+static int mhi_pci_do_d3cold_cycle(struct mhi_pci_device *mhi_pdev);
+
 static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 			      enum mhi_callback cb)
 {
@@ -1481,12 +1484,24 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 		cancel_delayed_work(&mhi_pdev->boot_dbg_work);
 		mhi_pdev->sbl_stall_count = 0;
 		mhi_pdev->sbl_reset_retries = 0;
-		/* downstream mhi,sfr-support: have the X55 report its crash reason */
 		if (of_machine_is_compatible("oneplus,kebab")) {
-			int ret = mhi_setup_sfr(mhi_cntrl, 256);
+			int ret;
 
+			/*
+			 * Run the stock 4.19 mhi_force_suspend() D3cold link
+			 * cycle synchronously before mhi_pm_mission_mode_transition()
+			 * rings HW event DBs or creates AMSS devices, so SDX55
+			 * executes pcie_enable_endpoint() -> L1_entry_core()
+			 * (clearing REQ_NOT_ENTR_L1) and switches to mission-mode
+			 * PCIe PHY settings.
+			 */
+			mhi_pci_do_d3cold_cycle(mhi_pdev);
+
+			/* downstream mhi,sfr-support: have the X55 report its crash reason */
+			ret = mhi_setup_sfr(mhi_cntrl, 256);
 			if (ret)
 				dev_warn(&pdev->dev, "SFR setup failed: %d\n", ret);
+			break;
 		}
 		if (!mhi_pdev->no_m3)
 			pm_runtime_allow(&pdev->dev);
@@ -1818,6 +1833,57 @@ static void mhi_pci_start(struct mhi_pci_device *mhi_pdev)
 	/* start health check */
 	if (!pdev->is_virtfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+}
+
+static int mhi_pci_do_d3cold_cycle(struct mhi_pci_device *mhi_pdev)
+{
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	int err = -EBUSY, i;
+
+	for (i = 0; i < 40; i++) {
+		err = mhi_pm_suspend(mhi_cntrl);
+		if (!err || err != -EBUSY)
+			break;
+		msleep(25);
+	}
+	if (err) {
+		dev_err(&pdev->dev, "Mission Mode D3cold cycle: M3 suspend failed (%d)\n",
+			err);
+		return err;
+	}
+
+	set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+	WRITE_ONCE(mhi_pdev->poll_paused, true);
+	cancel_delayed_work_sync(&mhi_pdev->poll_work);
+	if (!pdev->is_virtfn)
+		timer_delete_sync(&mhi_pdev->health_check_timer);
+
+	for (i = 0; i < mhi_cntrl->nr_irqs; i++)
+		disable_irq(mhi_cntrl->irq[i]);
+
+	err = qcom_pcie_d3cold_cycle(pdev);
+	mhi_pci_disable_rp_aer(pdev);
+
+	for (i = 0; i < mhi_cntrl->nr_irqs; i++)
+		enable_irq(mhi_cntrl->irq[i]);
+
+	WRITE_ONCE(mhi_pdev->poll_paused, false);
+	clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+
+	if (mhi_pdev->poll_irqs && !READ_ONCE(mhi_cntrl->ctrl_irq_seen))
+		queue_delayed_work(system_highpri_wq, &mhi_pdev->poll_work, 1);
+
+	if (!err || err == -ETIMEDOUT)
+		err = mhi_pm_resume(mhi_cntrl);
+
+	if (!pdev->is_virtfn)
+		mod_timer(&mhi_pdev->health_check_timer, jiffies + 30 * HZ);
+
+	if (err)
+		dev_warn(&pdev->dev, "Mission Mode D3cold cycle finished with err=%d\n",
+			 err);
+	return err;
 }
 
 static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
