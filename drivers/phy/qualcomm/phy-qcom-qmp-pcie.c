@@ -3174,7 +3174,6 @@ struct qmp_pcie {
 	struct phy *phy;
 	int mode;
 	bool drv_suspended;
-	unsigned long saved_refgen_rate;
 
 	struct clk_fixed_rate pipe_clk_fixed;
 	struct clk_fixed_rate aux_clk_fixed;
@@ -4493,6 +4492,18 @@ static void qmp_pcie_init_registers(struct qmp_pcie *qmp, const struct qmp_phy_c
 	qmp_configure(qmp->dev, ln_shrd, tbls->ln_shrd, tbls->ln_shrd_num);
 }
 
+static int qmp_pcie_set_refgen_rate(struct qmp_pcie *qmp, unsigned long rate)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(qmp_pciephy_clk_l); i++) {
+		if (!strcmp(qmp->clks[i].id, "refgen") && qmp->clks[i].clk)
+			return clk_set_rate(qmp->clks[i].clk, rate);
+	}
+
+	return 0;
+}
+
 static int qmp_pcie_init(struct phy *phy)
 {
 	struct qmp_pcie *qmp = phy_get_drvdata(phy);
@@ -4714,17 +4725,8 @@ static int qmp_pcie_drv_suspend(struct qmp_pcie *qmp)
 	clk_bulk_disable_unprepare(qmp->num_pipe_clks, qmp->pipe_clks);
 
 	for (i = ARRAY_SIZE(qmp_pciephy_clk_l) - 1; i >= 0; i--) {
-		if (!strcmp(qmp->clks[i].id, "refgen") && qmp->clks[i].clk) {
-			/*
-			 * Drop refgen from 100 MHz (gpll0 -> non-AO bi_tcxo) to
-			 * 19.2 MHz (bi_tcxo_ao) so gpll0/bi_tcxo can gate for
-			 * XO shutdown (CXSD/AOSD), matching kona bw-scale.
-			 */
-			qmp->saved_refgen_rate = clk_get_rate(qmp->clks[i].clk);
-			clk_set_rate(qmp->clks[i].clk, 19200000);
-		} else if (!qmp_pcie_clk_is_suppressible(qmp->clks[i].id)) {
+		if (!qmp_pcie_clk_is_suppressible(qmp->clks[i].id))
 			clk_disable_unprepare(qmp->clks[i].clk);
-		}
 	}
 
 	regulator_bulk_disable(qmp->cfg->num_vregs, qmp->vregs);
@@ -4745,11 +4747,7 @@ static int qmp_pcie_drv_resume(struct qmp_pcie *qmp)
 		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(qmp_pciephy_clk_l); i++) {
-		if (!strcmp(qmp->clks[i].id, "refgen") && qmp->clks[i].clk) {
-			if (qmp->saved_refgen_rate)
-				clk_set_rate(qmp->clks[i].clk,
-					     qmp->saved_refgen_rate);
-		} else if (!qmp_pcie_clk_is_suppressible(qmp->clks[i].id)) {
+		if (!qmp_pcie_clk_is_suppressible(qmp->clks[i].id)) {
 			ret = clk_prepare_enable(qmp->clks[i].clk);
 			if (ret)
 				goto err_clks;
@@ -4802,6 +4800,10 @@ static int qmp_pcie_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 		return qmp_pcie_drv_suspend(qmp);
 	case PHY_MODE_PCIE_DRV_RESUME:
 		return qmp_pcie_drv_resume(qmp);
+	case PHY_MODE_PCIE_DRV_BW_LOW:
+		return qmp_pcie_set_refgen_rate(qmp, 19200000);
+	case PHY_MODE_PCIE_DRV_BW_HIGH:
+		return qmp_pcie_set_refgen_rate(qmp, 100000000);
 	default:
 		dev_err(&phy->dev, "Unsupported submode %d\n", submode);
 		return -EINVAL;
