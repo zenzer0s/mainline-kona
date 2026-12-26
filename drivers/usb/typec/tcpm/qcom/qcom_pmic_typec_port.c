@@ -161,6 +161,7 @@
 struct pmic_typec_port_irq_data {
 	int				virq;
 	int				irq;
+	bool				wake_enabled;
 	struct pmic_typec_port		*pmic_typec_port;
 };
 
@@ -635,6 +636,18 @@ done:
 	(TYPEC_STATE_MACHINE_CHANGE_INT_EN | TYPEC_VBUS_ERROR_INT_EN | \
 	 TYPEC_DEBOUNCE_DONE_INT_EN)
 
+static bool pmic_typec_is_wake_irq(int virq)
+{
+	switch (virq) {
+	case PMIC_TYPEC_VBUS_IRQ:
+	case PMIC_TYPEC_CC_STATE_IRQ:
+	case PMIC_TYPEC_ATTACH_DETACH_IRQ:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 				      struct tcpm_port *tcpm_port)
 {
@@ -679,8 +692,14 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 
 	pmic_typec_port->tcpm_port = tcpm_port;
 
-	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
-		enable_irq(pmic_typec_port->irq_data[i].irq);
+	for (i = 0; i < pmic_typec_port->nr_irqs; i++) {
+		struct pmic_typec_port_irq_data *irq_data = &pmic_typec_port->irq_data[i];
+
+		enable_irq(irq_data->irq);
+		if (pmic_typec_is_wake_irq(irq_data->virq) &&
+		    !enable_irq_wake(irq_data->irq))
+			irq_data->wake_enabled = true;
+	}
 
 done:
 	if (ret)
@@ -694,10 +713,32 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
 	int i;
 
-	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
-		disable_irq(pmic_typec_port->irq_data[i].irq);
+	for (i = 0; i < pmic_typec_port->nr_irqs; i++) {
+		struct pmic_typec_port_irq_data *irq_data = &pmic_typec_port->irq_data[i];
+
+		if (irq_data->wake_enabled) {
+			disable_irq_wake(irq_data->irq);
+			irq_data->wake_enabled = false;
+		}
+		disable_irq(irq_data->irq);
+	}
 
 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
+}
+
+static void qcom_pmic_typec_port_resume(struct pmic_typec *tcpm)
+{
+	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+
+	if (!pmic_typec_port || !pmic_typec_port->tcpm_port)
+		return;
+
+	/*
+	 * Re-sync VBUS and CC state after s2idle suspend in case an attach or
+	 * detach edge occurred while non-wakeup IRQs were masked.
+	 */
+	tcpm_vbus_change(pmic_typec_port->tcpm_port);
+	tcpm_cc_change(pmic_typec_port->tcpm_port);
 }
 
 int qcom_pmic_typec_port_probe(struct platform_device *pdev,
@@ -771,6 +812,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 
 	tcpm->port_start = qcom_pmic_typec_port_start;
 	tcpm->port_stop = qcom_pmic_typec_port_stop;
+	tcpm->port_resume = qcom_pmic_typec_port_resume;
 
 	return 0;
 }
