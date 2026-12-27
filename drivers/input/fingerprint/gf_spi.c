@@ -41,6 +41,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/proc_fs.h>
 #include <linux/goodix_fp_notify.h>
+#include <linux/synaptics_tcm_notify.h>
 #include "gf_spi.h"
 
 #if defined(USE_SPI_BUS)
@@ -98,8 +99,10 @@ static ssize_t tp_fp_enable_write(struct file *file, const char __user *buf,
 	if (copy_from_user(tmp, buf, count))
 		return -EFAULT;
 	tmp[count] = '\0';
-	if (kstrtoint(strim(tmp), 10, &val) == 0)
+	if (kstrtoint(strim(tmp), 10, &val) == 0) {
 		tp_fp_enable_state = val;
+		synaptics_tcm_set_fp_enable(val != 0);
+	}
 	return count;
 }
 

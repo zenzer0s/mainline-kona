@@ -239,6 +239,7 @@ struct tcm_data {
 	bool zero_len_cmd_3byte;
 	bool report_ctrl_unsupported;
 	bool game_mode;
+	bool fp_enable;
 	bool screen_on;
 	bool in_gesture_mode;
 	bool in_deep_sleep;
@@ -1099,6 +1100,28 @@ static int tcm_read_one_message(struct tcm_data *tcm)
 		return 0;
 	}
 
+	if (header->code == REPORT_TOUCH_HOLD) {
+		size_t payload_len = total_len > sizeof(*header) ?
+				     total_len - sizeof(*header) : 0;
+		const u8 *payload = buf + sizeof(*header);
+
+		if (payload_len >= 1 && payload[0] != 0) {
+			if (!time_before(jiffies,
+					 tcm->last_gesture_jiffies + msecs_to_jiffies(150))) {
+				tcm->last_gesture_jiffies = jiffies;
+				pm_wakeup_event(&tcm->client->dev, 1000);
+				dev_info(&tcm->client->dev,
+					 "FOD touch-hold wakeup (len=%zu p0=%#x)\n",
+					 payload_len, payload[0]);
+				input_report_key(tcm->input, KEY_WAKEUP, 1);
+				input_sync(tcm->input);
+				input_report_key(tcm->input, KEY_WAKEUP, 0);
+				input_sync(tcm->input);
+			}
+		}
+		return 0;
+	}
+
 	/* Only command responses and IDENTIFY reports should wake command waiters. */
 	if (header->code != REPORT_OK && header->code != REPORT_IDENTIFY &&
 	    header->code != REPORT_NOT_IMPLEMENTED && header->code != REPORT_ERROR)
@@ -1236,6 +1259,7 @@ static void tcm_activate_normal_mode_locked(struct tcm_data *tcm, bool reprogram
 	if (!tcm->gesture_mask)
 		tcm_set_dynamic_config(tcm, DC_GESTURE_MASK, 0);
 	tcm_set_dynamic_config(tcm, DC_TOUCH_HOLD, 0);
+	tcm_enable_report(tcm, REPORT_TOUCH_HOLD, false);
 
 	if (tcm->game_mode) {
 		freq_ret = tcm_set_game_mode_locked(tcm, true);
@@ -1448,7 +1472,7 @@ static void tcm_screen_work_fn(struct work_struct *work)
 
 	mutex_lock(&tcm->mode_mutex);
 	if (!on) {
-		if (tcm->gesture_mask != 0) {
+		if (tcm->gesture_mask != 0 || tcm->fp_enable) {
 			if (tcm->in_deep_sleep) {
 				tcm_read_message_len(tcm, TCM_EXIT_DEEP_SLEEP, NULL, 0,
 						     NULL, 0, NULL);
@@ -1457,10 +1481,17 @@ static void tcm_screen_work_fn(struct work_struct *work)
 			tcm_enable_report(tcm, REPORT_TOUCH, true);
 			tcm_set_dynamic_config(tcm, DC_IN_WAKEUP_GESTURE_MODE, 1);
 			tcm_set_dynamic_config(tcm, DC_GESTURE_MASK, 0xffff);
+			if (tcm->fp_enable) {
+				tcm_set_dynamic_config(tcm, DC_TOUCH_HOLD, 1);
+				tcm_enable_report(tcm, REPORT_TOUCH_HOLD, true);
+			} else {
+				tcm_set_dynamic_config(tcm, DC_TOUCH_HOLD, 0);
+				tcm_enable_report(tcm, REPORT_TOUCH_HOLD, false);
+			}
 			tcm->in_gesture_mode = true;
 			dev_info(&tcm->client->dev,
-				 "entered wakeup gesture mode (mask=0x%x)\n",
-				 tcm->gesture_mask);
+				 "entered wakeup gesture mode (mask=0x%x fp=%d)\n",
+				 tcm->gesture_mask, tcm->fp_enable);
 		} else {
 			tcm->in_gesture_mode = false;
 			if (!tcm->in_deep_sleep) {
@@ -1486,6 +1517,25 @@ void synaptics_tcm_notify_screen_state(bool on)
 	schedule_work(&tcm->screen_work);
 }
 EXPORT_SYMBOL_GPL(synaptics_tcm_notify_screen_state);
+
+void synaptics_tcm_set_fp_enable(bool enable)
+{
+	struct tcm_data *tcm = READ_ONCE(g_tcm_data);
+
+	if (!tcm)
+		return;
+	mutex_lock(&tcm->mode_mutex);
+	if (tcm->fp_enable == enable) {
+		mutex_unlock(&tcm->mode_mutex);
+		return;
+	}
+	tcm->fp_enable = enable;
+	mutex_unlock(&tcm->mode_mutex);
+
+	if (!READ_ONCE(tcm->screen_on))
+		schedule_work(&tcm->screen_work);
+}
+EXPORT_SYMBOL_GPL(synaptics_tcm_set_fp_enable);
 
 static ssize_t tcm_proc_gesture_read(struct file *file, char __user *buf,
 				     size_t count, loff_t *ppos)
