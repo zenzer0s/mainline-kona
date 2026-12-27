@@ -547,17 +547,17 @@
 
 		cpu4_opp14: opp-2054400000 {
 			opp-hz = /bits/ 64 <2054400000>;
-			opp-peak-kBps = <7216000 48537600>;
+			opp-peak-kBps = <8368000 48537600>;
 		};
 
 		cpu4_opp15: opp-2150400000 {
 			opp-hz = /bits/ 64 <2150400000>;
-			opp-peak-kBps = <7216000 51609600>;
+			opp-peak-kBps = <8368000 51609600>;
 		};
 
 		cpu4_opp16: opp-2246400000 {
 			opp-hz = /bits/ 64 <2246400000>;
-			opp-peak-kBps = <7216000 51609600>;
+			opp-peak-kBps = <8368000 51609600>;
 		};
 
 		cpu4_opp17: opp-2342400000 {
@@ -647,12 +647,12 @@
 
 		cpu7_opp15: opp-2361600000 {
 			opp-hz = /bits/ 64 <2361600000>;
-			opp-peak-kBps = <8368000 51609600>;
+			opp-peak-kBps = <10944000 51609600>;
 		};
 
 		cpu7_opp16: opp-2457600000 {
 			opp-hz = /bits/ 64 <2457600000>;
-			opp-peak-kBps = <8368000 51609600>;
+			opp-peak-kBps = <10944000 51609600>;
 		};
 
 		cpu7_opp17: opp-2553600000 {
