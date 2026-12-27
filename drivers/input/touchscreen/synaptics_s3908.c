@@ -1191,9 +1191,22 @@ static void tcm_program_normal_config_locked(struct tcm_data *tcm, u16 cfg_max_l
 	}
 }
 
+static void tcm_set_supplies_lpm(struct tcm_data *tcm, bool lpm)
+{
+	int load_uA = lpm ? 1000 : 50000;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(tcm->supplies); i++) {
+		if (tcm->supplies[i].consumer)
+			regulator_set_load(tcm->supplies[i].consumer, load_uA);
+	}
+}
+
 static void tcm_activate_normal_mode_locked(struct tcm_data *tcm, bool reprogram_cfg)
 {
 	int sleep_ret, freq_ret;
+
+	tcm_set_supplies_lpm(tcm, false);
 
 	/*
 	 * Always wake the controller out of deep sleep and gesture mode on
@@ -1456,6 +1469,7 @@ static void tcm_screen_work_fn(struct work_struct *work)
 				tcm->in_deep_sleep = true;
 			}
 		}
+		tcm_set_supplies_lpm(tcm, true);
 	} else {
 		tcm_activate_normal_mode_locked(tcm, true);
 	}
@@ -1627,6 +1641,7 @@ static int tcm_probe(struct i2c_client *client)
 	if (IS_ERR(tcm->reset_gpio))
 		return PTR_ERR(tcm->reset_gpio);
 
+	tcm_set_supplies_lpm(tcm, false);
 	ret = regulator_bulk_enable(ARRAY_SIZE(tcm->supplies), tcm->supplies);
 	if (ret)
 		return ret;
