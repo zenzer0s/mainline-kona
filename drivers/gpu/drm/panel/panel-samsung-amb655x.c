@@ -42,6 +42,7 @@ struct amb655x {
 	bool prepared;
 	bool bl_ready;
 	bool hbm_user;
+	bool hbm_dimlayer;
 	bool hbm_fp;
 	bool hbm_hw;
 	bool bl_hbm;
@@ -227,7 +228,7 @@ static void amb655x_bl_restore_work(struct work_struct *work)
 	mutex_lock(&ctx->lock);
 	if (ctx->prepared) {
 		ctx->bl_ready = true;
-		if (ctx->hbm_user || ctx->hbm_fp)
+		if (ctx->hbm_user || ctx->hbm_dimlayer || ctx->hbm_fp)
 			amb655x_apply_hbm_locked(ctx, true);
 		else if (ctx->saved_brightness > 0)
 			amb655x_apply_brightness_locked(ctx, ctx->saved_brightness);
@@ -328,6 +329,7 @@ static int amb655x_unprepare(struct drm_panel *panel)
 	mutex_lock(&ctx->lock);
 	ctx->prepared = false;
 	ctx->bl_ready = false;
+	ctx->hbm_dimlayer = false;
 	ctx->hbm_fp = false;
 	ctx->hbm_hw = false;
 	ctx->bl_hbm = false;
@@ -492,17 +494,31 @@ static int amb655x_apply_hbm_locked(struct amb655x *ctx, bool enable)
 	return ret;
 }
 
-static int amb655x_set_hbm_source(struct amb655x *ctx, bool is_fp, bool enable)
+enum amb655x_hbm_src {
+	AMB655X_HBM_USER,
+	AMB655X_HBM_DIMLAYER,
+	AMB655X_HBM_FP,
+};
+
+static int amb655x_set_hbm_source(struct amb655x *ctx,
+				  enum amb655x_hbm_src src, bool enable)
 {
 	bool effective;
 	int ret;
 
 	mutex_lock(&ctx->lock);
-	if (is_fp)
-		ctx->hbm_fp = enable;
-	else
+	switch (src) {
+	case AMB655X_HBM_USER:
 		ctx->hbm_user = enable;
-	effective = ctx->hbm_user || ctx->hbm_fp;
+		break;
+	case AMB655X_HBM_DIMLAYER:
+		ctx->hbm_dimlayer = enable;
+		break;
+	case AMB655X_HBM_FP:
+		ctx->hbm_fp = enable;
+		break;
+	}
+	effective = ctx->hbm_user || ctx->hbm_dimlayer || ctx->hbm_fp;
 	ret = amb655x_apply_hbm_locked(ctx, effective);
 	mutex_unlock(&ctx->lock);
 
@@ -528,7 +544,32 @@ static ssize_t hbm_store(struct kobject *kobj, struct kobj_attribute *attr,
 	ret = kstrtouint(buf, 0, &val);
 	if (ret)
 		return ret;
-	ret = amb655x_set_hbm_source(ctx, false, val != 0);
+	ret = amb655x_set_hbm_source(ctx, AMB655X_HBM_USER, val != 0);
+	return ret ? ret : count;
+}
+
+static ssize_t dimlayer_hbm_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	struct amb655x *ctx = g_amb655x_ctx;
+
+	return sysfs_emit(buf, "%d\n", ctx && ctx->hbm_dimlayer ? 1 : 0);
+}
+
+static ssize_t dimlayer_hbm_store(struct kobject *kobj,
+				  struct kobj_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct amb655x *ctx = g_amb655x_ctx;
+	unsigned int val;
+	int ret;
+
+	if (!ctx)
+		return -ENODEV;
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+	ret = amb655x_set_hbm_source(ctx, AMB655X_HBM_DIMLAYER, val != 0);
 	return ret ? ret : count;
 }
 
@@ -552,13 +593,17 @@ static ssize_t notify_fppress_store(struct kobject *kobj, struct kobj_attribute 
 	if (ret)
 		return ret;
 	if (val) {
-		ret = amb655x_set_hbm_source(ctx, true, true);
+		/*
+		 * If dimlayer_hbm already armed hardware HBM, amb655x_apply_hbm_locked
+		 * is an instant 0 ms no-op so gf_notify_ui_ready(true) fires immediately.
+		 */
+		ret = amb655x_set_hbm_source(ctx, AMB655X_HBM_FP, true);
 		if (ret)
 			return ret;
 		gf_notify_ui_ready(true);
 	} else {
 		gf_notify_ui_ready(false);
-		ret = amb655x_set_hbm_source(ctx, true, false);
+		ret = amb655x_set_hbm_source(ctx, AMB655X_HBM_FP, false);
 		if (ret)
 			return ret;
 	}
@@ -566,10 +611,12 @@ static ssize_t notify_fppress_store(struct kobject *kobj, struct kobj_attribute 
 }
 
 static struct kobj_attribute amb655x_hbm_attr = __ATTR_RW(hbm);
+static struct kobj_attribute amb655x_dimlayer_hbm_attr = __ATTR_RW(dimlayer_hbm);
 static struct kobj_attribute amb655x_fppress_attr = __ATTR_RW(notify_fppress);
 
 static struct attribute *amb655x_oplus_attrs[] = {
 	&amb655x_hbm_attr.attr,
+	&amb655x_dimlayer_hbm_attr.attr,
 	&amb655x_fppress_attr.attr,
 	NULL,
 };
