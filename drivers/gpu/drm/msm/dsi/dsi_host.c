@@ -2627,6 +2627,9 @@ void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_ho
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	if (!msm_host->power_on)
+		return;
+
 	pm_runtime_get_sync(&msm_host->pdev->dev);
 
 	msm_disp_snapshot_add_block(disp_state, msm_host->ctrl_size,

@@ -874,7 +874,7 @@ int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy)
 
 void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy *phy)
 {
-	if (!phy)
+	if (!phy || !phy->pll_on)
 		return;
 
 	if (pm_runtime_resume_and_get(&phy->pdev->dev) < 0)
