@@ -84,7 +84,7 @@
 #define DC_GESTURE_MASK				0xfe
 
 /* Report rates from 4.19 kebab kona-mtp.dtsi: 1=180Hz, 2=120Hz, 3=240Hz */
-#define TCM_REPORT_RATE_DEFAULT			1
+#define TCM_REPORT_RATE_DEFAULT			3
 #define TCM_REPORT_RATE_GAME			3
 #define TCM_GAME_NOISE_LENGTH			0x0a
 
