@@ -241,6 +241,7 @@ struct qcomtee_object {
 
 	struct qcomtee_object_operations *ops;
 	struct work_struct work;
+	struct rcu_head rcu;
 };
 
 /* Static instances of qcomtee_object objects. */

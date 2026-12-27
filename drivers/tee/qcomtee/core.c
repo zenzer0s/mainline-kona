@@ -116,39 +116,50 @@ static void qcomtee_release_qtee_object(struct qcomtee_object *object)
 	queue_work(qcomtee->wq, &object->work);
 }
 
-static void qcomtee_object_release(struct kref *refcount)
+static void qcomtee_do_release_cb_object(struct work_struct *work)
 {
-	struct qcomtee_object *object;
-	const char *name;
+	struct qcomtee_object *object =
+		container_of(work, struct qcomtee_object, work);
+	const char *name = object->name;
 
-	object = container_of(refcount, struct qcomtee_object, refcount);
+	if (object->ops->release)
+		object->ops->release(object);
 
-	/*
-	 * qcomtee_object_get() is called in a RCU read lock. synchronize_rcu()
-	 * to avoid releasing the object while it is being accessed in
-	 * qcomtee_object_get().
-	 */
-	synchronize_rcu();
+	kfree_const(name);
+}
+
+static void qcomtee_object_release_rcu(struct rcu_head *rcu)
+{
+	struct qcomtee_object *object =
+		container_of(rcu, struct qcomtee_object, rcu);
 
 	switch (typeof_qcomtee_object(object)) {
 	case QCOMTEE_OBJECT_TYPE_TEE:
 		qcomtee_release_qtee_object(object);
-
 		break;
 	case QCOMTEE_OBJECT_TYPE_CB:
-		name = object->name;
-
-		if (object->ops->release)
-			object->ops->release(object);
-
-		kfree_const(name);
-
+		INIT_WORK(&object->work, qcomtee_do_release_cb_object);
+		schedule_work(&object->work);
 		break;
 	case QCOMTEE_OBJECT_TYPE_ROOT:
 	case QCOMTEE_OBJECT_TYPE_NULL:
 	default:
 		break;
 	}
+}
+
+static void qcomtee_object_release(struct kref *refcount)
+{
+	struct qcomtee_object *object;
+
+	object = container_of(refcount, struct qcomtee_object, refcount);
+
+	/*
+	 * qcomtee_object_get() is called in an RCU read-side critical section.
+	 * Defer release via call_rcu() instead of blocking in synchronize_rcu()
+	 * so synchronous QTEE invocations do not stall ~15-30 ms per object.
+	 */
+	call_rcu(&object->rcu, qcomtee_object_release_rcu);
 }
 
 /**

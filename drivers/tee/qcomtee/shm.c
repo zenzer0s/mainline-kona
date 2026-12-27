@@ -8,6 +8,7 @@
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/dma-map-ops.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/xarray.h>
 
 #include "qcomtee.h"
@@ -228,10 +229,108 @@ err_pages:
 	return rc;
 }
 
+/*
+ * Cache recently freed kernel-private (TEE_SHM_PRIV) message buffers together
+ * with their TrustZone SHM bridge handle. Deleting a 2 MiB SHM bridge costs
+ * ~22-25 ms in TrustZone on SM8250, which otherwise dominates every QSEECom
+ * command (e.g. ~120 ms wasted across 5 commands per fingerprint unlock).
+ */
+#define QCOMTEE_PRIV_CACHE_MAX		8
+#define QCOMTEE_PRIV_CACHE_MAX_PAGES	(SZ_12M / PAGE_SIZE)
+
+struct qcomtee_cached_shm {
+	void *kaddr;
+	phys_addr_t paddr;
+	struct page **pages;
+	size_t num_pages;
+	u64 sec_world_id;
+	bool is_cma;
+};
+
+struct qcomtee_shm_pool {
+	struct tee_shm_pool pool;
+	struct mutex cache_lock;
+	struct qcomtee_cached_shm cache[QCOMTEE_PRIV_CACHE_MAX];
+	unsigned int cache_count;
+	size_t cache_pages;
+};
+
+static inline struct qcomtee_shm_pool *to_qcomtee_pool(struct tee_shm_pool *pool)
+{
+	return container_of(pool, struct qcomtee_shm_pool, pool);
+}
+
+static bool qcomtee_priv_cache_get(struct qcomtee_shm_pool *qpool,
+				   struct tee_shm *shm, size_t nr_pages)
+{
+	int best = -1;
+	unsigned int i;
+
+	mutex_lock(&qpool->cache_lock);
+	for (i = 0; i < qpool->cache_count; i++) {
+		size_t np = qpool->cache[i].num_pages;
+
+		if (np >= nr_pages && np <= nr_pages + 16) {
+			if (best < 0 || np < qpool->cache[best].num_pages)
+				best = i;
+		}
+	}
+
+	if (best >= 0) {
+		struct qcomtee_cached_shm entry = qpool->cache[best];
+
+		qpool->cache[best] = qpool->cache[--qpool->cache_count];
+		qpool->cache_pages -= entry.num_pages;
+		mutex_unlock(&qpool->cache_lock);
+
+		shm->kaddr = entry.kaddr;
+		shm->paddr = entry.paddr;
+		shm->size = entry.num_pages * PAGE_SIZE;
+		shm->pages = entry.pages;
+		shm->num_pages = entry.num_pages;
+		shm->sec_world_id = entry.sec_world_id;
+		return true;
+	}
+
+	mutex_unlock(&qpool->cache_lock);
+	return false;
+}
+
+static bool qcomtee_priv_cache_put(struct qcomtee_shm_pool *qpool,
+				   struct tee_shm *shm, bool is_cma)
+{
+	mutex_lock(&qpool->cache_lock);
+	if (qpool->cache_count < QCOMTEE_PRIV_CACHE_MAX &&
+	    qpool->cache_pages + shm->num_pages <= QCOMTEE_PRIV_CACHE_MAX_PAGES) {
+		struct qcomtee_cached_shm *entry =
+			&qpool->cache[qpool->cache_count++];
+
+		entry->kaddr = shm->kaddr;
+		entry->paddr = shm->paddr;
+		entry->pages = shm->pages;
+		entry->num_pages = shm->num_pages;
+		entry->sec_world_id = shm->sec_world_id;
+		entry->is_cma = is_cma;
+		qpool->cache_pages += shm->num_pages;
+		mutex_unlock(&qpool->cache_lock);
+
+		shm->kaddr = NULL;
+		shm->pages = NULL;
+		return true;
+	}
+	mutex_unlock(&qpool->cache_lock);
+	return false;
+}
+
 static int pool_op_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
 			 size_t size, size_t align)
 {
+	struct qcomtee_shm_pool *qpool = to_qcomtee_pool(pool);
 	size_t nr_pages = DIV_ROUND_UP(size, PAGE_SIZE);
+
+	if ((shm->flags & TEE_SHM_PRIV) &&
+	    qcomtee_priv_cache_get(qpool, shm, nr_pages))
+		return 0;
 
 	if (nr_pages >= QCOMTEE_CMA_MIN_PAGES) {
 		int rc = qcomtee_shm_alloc_contig(shm, nr_pages);
@@ -245,7 +344,19 @@ static int pool_op_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
 
 static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
 {
-	if (shm->kaddr && xa_erase(&qcomtee_cma_shms, page_to_pfn(virt_to_page(shm->kaddr)))) {
+	struct qcomtee_shm_pool *qpool = to_qcomtee_pool(pool);
+	bool is_cma = false;
+
+	if (shm->kaddr)
+		is_cma = xa_load(&qcomtee_cma_shms,
+				 page_to_pfn(virt_to_page(shm->kaddr))) != NULL;
+
+	if ((shm->flags & TEE_SHM_PRIV) && shm->kaddr && shm->pages &&
+	    shm->num_pages && qcomtee_priv_cache_put(qpool, shm, is_cma))
+		return;
+
+	if (is_cma) {
+		xa_erase(&qcomtee_cma_shms, page_to_pfn(virt_to_page(shm->kaddr)));
 		qcomtee_shm_unregister(shm->ctx, shm);
 		dma_release_from_contiguous(NULL, virt_to_page(shm->kaddr), shm->num_pages);
 		kfree(shm->pages);
@@ -259,7 +370,31 @@ static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
 
 static void pool_op_destroy_pool(struct tee_shm_pool *pool)
 {
-	kfree(pool);
+	struct qcomtee_shm_pool *qpool = to_qcomtee_pool(pool);
+	unsigned int i;
+
+	mutex_lock(&qpool->cache_lock);
+	for (i = 0; i < qpool->cache_count; i++) {
+		struct qcomtee_cached_shm *entry = &qpool->cache[i];
+
+		qcom_tzmem_shm_bridge_delete(entry->sec_world_id);
+		if (entry->is_cma) {
+			xa_erase(&qcomtee_cma_shms,
+				 page_to_pfn(virt_to_page(entry->kaddr)));
+			dma_release_from_contiguous(NULL,
+						    virt_to_page(entry->kaddr),
+						    entry->num_pages);
+		} else {
+			free_pages_exact(entry->kaddr,
+					 entry->num_pages * PAGE_SIZE);
+		}
+		kfree(entry->pages);
+	}
+	qpool->cache_count = 0;
+	qpool->cache_pages = 0;
+	mutex_unlock(&qpool->cache_lock);
+	mutex_destroy(&qpool->cache_lock);
+	kfree(qpool);
 }
 
 static const struct tee_shm_pool_ops pool_ops = {
@@ -270,13 +405,14 @@ static const struct tee_shm_pool_ops pool_ops = {
 
 struct tee_shm_pool *qcomtee_shm_pool_alloc(void)
 {
-	struct tee_shm_pool *pool;
+	struct qcomtee_shm_pool *qpool;
 
-	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
-	if (!pool)
+	qpool = kzalloc(sizeof(*qpool), GFP_KERNEL);
+	if (!qpool)
 		return ERR_PTR(-ENOMEM);
 
-	pool->ops = &pool_ops;
+	mutex_init(&qpool->cache_lock);
+	qpool->pool.ops = &pool_ops;
 
-	return pool;
+	return &qpool->pool;
 }

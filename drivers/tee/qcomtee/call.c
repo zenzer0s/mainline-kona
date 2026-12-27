@@ -793,6 +793,7 @@ static void qcomtee_remove(struct platform_device *pdev)
 	struct qcomtee *qcomtee = platform_get_drvdata(pdev);
 
 	teedev_close_context(qcomtee->ctx);
+	rcu_barrier();
 	/* Wait for RELEASE operations to be processed for QTEE objects. */
 	tee_device_unregister(qcomtee->teedev);
 	destroy_workqueue(qcomtee->wq);
