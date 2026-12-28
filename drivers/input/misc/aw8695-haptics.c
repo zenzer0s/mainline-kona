@@ -566,6 +566,26 @@ enum aw8695_work_mode {
 	AW8695_CONT_MODE,
 };
 
+#define AW8695_FF_MAX_EFFECTS			16
+#define AW8695_FF_MAX_PCM_LEN			(64 * 1024)
+
+struct aw8695_ff_effect_stream {
+	u32 effect_id;
+	u32 length;
+	u32 play_rate_hz;
+	const s8 __user *data;
+};
+
+struct aw8695_ff_slot {
+	bool used;
+	u16 type;
+	u16 duration_ms;
+	u16 magnitude;
+	u32 play_rate_hz;
+	u32 length;
+	u8 *data;
+};
+
 struct aw8695_data {
 	struct input_dev *input_dev;
 	struct i2c_client *client;
@@ -632,6 +652,17 @@ struct aw8695_data {
 	u8 rtp_tx_buf[RICHTAP_RTP_MAX_CHUNK + 1];
 	atomic_t done_flag;
 	bool haptic_rtp_mode;
+	/* Standard Linux EV_FF (FF_CONSTANT + FF_CUSTOM 24 kHz RTP + FF_GAIN) */
+	struct mutex ff_slot_lock;
+	struct work_struct ff_work;
+	struct work_struct ff_stop_work;
+	struct work_struct ff_gain_work;
+	struct hrtimer ff_timer;
+	atomic_t ff_active_id;
+	atomic_t ff_cancel;
+	atomic_t ff_gain;
+	bool ff_playing;
+	struct aw8695_ff_slot *ff_slots;
 };
 
 /*
@@ -793,22 +824,6 @@ static int aw8695_set_work_mode(struct aw8695_data *haptics,
 	}
 
 	return err;
-}
-
-static int aw8695_haptics_play(struct input_dev *dev, void *data,
-			       struct ff_effect *effect)
-{
-	struct aw8695_data *haptics = input_get_drvdata(dev);
-	int level;
-
-	level = effect->u.rumble.strong_magnitude;
-	if (!level)
-		level = effect->u.rumble.weak_magnitude;
-
-	haptics->running = level;
-	schedule_work(&haptics->play_work);
-
-	return 0;
 }
 
 static void aw8695_hw_reset(struct aw8695_data *haptics);
@@ -981,6 +996,11 @@ static void aw8695_close(struct input_dev *input)
 	struct device *dev = &haptics->client->dev;
 	int err = 0;
 
+	atomic_set(&haptics->ff_cancel, 1);
+	hrtimer_cancel(&haptics->ff_timer);
+	cancel_work_sync(&haptics->ff_work);
+	cancel_work_sync(&haptics->ff_stop_work);
+	cancel_work_sync(&haptics->ff_gain_work);
 	cancel_work_sync(&haptics->play_work);
 	mutex_lock(&haptics->lock);
 	if (!haptics->haptic_rtp_mode)
@@ -1785,6 +1805,8 @@ static int aw8695_rtp_write_fifo(struct aw8695_data *haptics, const u8 *buf, siz
 		size_t chunk;
 		int ret;
 
+		if (haptics->ff_playing && atomic_read(&haptics->ff_cancel))
+			return -ECANCELED;
 		if (ktime_us_delta(ktime_get(), t_start) > 800000)
 			return -ETIMEDOUT;
 		ret = regmap_read(haptics->regmap, AW8695_SYSST, &sysst);
@@ -3295,6 +3317,379 @@ static const struct regmap_config aw8695_regmap_config = {
 	.cache_type = REGCACHE_NONE,
 };
 
+static u8 aw8695_ff_calc_gain(u16 magnitude, u16 master_gain)
+{
+	u32 scaled;
+
+	/*
+	 * Map Linux EV_FF magnitude (0..0x7fff) and master FF_GAIN (0..0xffff)
+	 * to AW8697 hardware gain (0x10..0x80). 0x80 is 1.0x nominal drive.
+	 */
+	if (magnitude == 0 || master_gain == 0)
+		return 0x10;
+	if (magnitude > 0x7fff)
+		magnitude = 0x7fff;
+	scaled = ((u32)magnitude * (u32)master_gain) / 0xffffU;
+	scaled = (scaled * 0x80U) / 0x7fffU;
+	if (scaled < 0x10U)
+		scaled = 0x10U;
+	if (scaled > 0x80U)
+		scaled = 0x80U;
+	return (u8)scaled;
+}
+
+static enum hrtimer_restart aw8695_ff_timer_func(struct hrtimer *timer)
+{
+	struct aw8695_data *haptics =
+		container_of(timer, struct aw8695_data, ff_timer);
+
+	atomic_set(&haptics->ff_cancel, 1);
+	if (haptics->rtp_wq)
+		queue_work(haptics->rtp_wq, &haptics->ff_stop_work);
+	else
+		schedule_work(&haptics->ff_stop_work);
+	return HRTIMER_NORESTART;
+}
+
+static void aw8695_ff_stop_work(struct work_struct *work)
+{
+	struct aw8695_data *haptics =
+		container_of(work, struct aw8695_data, ff_stop_work);
+
+	mutex_lock(&haptics->lock);
+	if (!haptics->haptic_rtp_mode)
+		aw8695_haptics_stop(haptics);
+	mutex_unlock(&haptics->lock);
+}
+
+static void aw8695_ff_gain_work(struct work_struct *work)
+{
+	struct aw8695_data *haptics =
+		container_of(work, struct aw8695_data, ff_gain_work);
+	u8 hw_gain = aw8695_ff_calc_gain(0x7fff, (u16)atomic_read(&haptics->ff_gain));
+
+	mutex_lock(&haptics->lock);
+	if (!haptics->haptic_rtp_mode)
+		aw8695_haptic_set_gain(haptics, hw_gain);
+	mutex_unlock(&haptics->lock);
+}
+
+static void aw8695_ff_work(struct work_struct *work)
+{
+	struct aw8695_data *haptics =
+		container_of(work, struct aw8695_data, ff_work);
+	struct device *dev = &haptics->client->dev;
+	int id = atomic_read(&haptics->ff_active_id);
+	u16 type = 0, duration_ms = 0, magnitude = 0x7fff;
+	u32 length = 0;
+	u8 *pcm = NULL;
+	u8 hw_gain;
+	int err;
+
+	if (id < 0 || id >= AW8695_FF_MAX_EFFECTS)
+		return;
+
+	mutex_lock(&haptics->ff_slot_lock);
+	if (haptics->ff_slots && haptics->ff_slots[id].used) {
+		struct aw8695_ff_slot *slot = &haptics->ff_slots[id];
+
+		type = slot->type;
+		duration_ms = slot->duration_ms;
+		magnitude = slot->magnitude;
+		length = slot->length;
+		if (type == FF_PERIODIC && slot->data && length > 0) {
+			pcm = kvmalloc(length, GFP_KERNEL);
+			if (pcm)
+				memcpy(pcm, slot->data, length);
+		}
+	}
+	mutex_unlock(&haptics->ff_slot_lock);
+
+	if (atomic_read(&haptics->ff_cancel)) {
+		kvfree(pcm);
+		return;
+	}
+
+	if (type == FF_PERIODIC && pcm) {
+		ktime_t t_end;
+		u64 max_wait_us = div_u64((u64)length * 1000000ULL, 24000) + 150000ULL;
+
+		/* Custom PCM effects carry their own strength/scale in magnitude. */
+		hw_gain = aw8695_ff_calc_gain(magnitude, 0xffff);
+		aw8695_pm_qos_enable(haptics, true);
+		mutex_lock(&haptics->lock);
+		if (atomic_read(&haptics->ff_cancel)) {
+			mutex_unlock(&haptics->lock);
+			aw8695_pm_qos_enable(haptics, false);
+			kvfree(pcm);
+			return;
+		}
+		haptics->haptic_rtp_mode = true;
+		haptics->ff_playing = true;
+		aw8695_haptics_stop(haptics);
+		aw8695_haptic_set_rtp_aei(haptics, false);
+		aw8695_haptic_set_bst_vol(haptics, 0x11);
+		aw8695_richtap_set_osc_clock(haptics, true);
+		aw8695_haptic_set_gain(haptics, hw_gain);
+		aw8695_set_work_mode(haptics, AW8695_RTP_MODE);
+		aw8695_interrupt_clear(haptics);
+		regmap_update_bits(haptics->regmap, AW8695_GO,
+				   AW8695_GO_ENABLE, AW8695_GO_ENABLE);
+		usleep_range(500, 800);
+
+		err = aw8695_rtp_write_fifo(haptics, pcm, length);
+		if (err && err != -ECANCELED)
+			dev_warn(dev, "FF RTP write failed: %d\n", err);
+
+		/*
+		 * Wait for AW8697 to finish draining the RTP FIFO and return to
+		 * standby (GLB_STATE[3:0] == 0). Do NOT poll SYSST_DONES right
+		 * after write, as it can still read 1 before playback finishes.
+		 */
+		if (!err && !atomic_read(&haptics->ff_cancel)) {
+			unsigned int glb = 0;
+
+			usleep_range(1000, 1500);
+			t_end = ktime_add_us(ktime_get(), max_wait_us);
+			while (!atomic_read(&haptics->ff_cancel)) {
+				if (regmap_read(haptics->regmap, AW8695_GLB_STATE, &glb) ||
+				    (glb & 0x0f) == 0 ||
+				    ktime_after(ktime_get(), t_end))
+					break;
+				usleep_range(500, 900);
+			}
+		}
+
+		if (atomic_read(&haptics->ff_cancel))
+			aw8695_haptics_stop(haptics);
+		aw8695_richtap_set_osc_clock(haptics, false);
+		haptics->ff_playing = false;
+		haptics->haptic_rtp_mode = false;
+		mutex_unlock(&haptics->lock);
+		aw8695_pm_qos_enable(haptics, false);
+		kvfree(pcm);
+	} else if (type == FF_CONSTANT && duration_ms > 0) {
+		hw_gain = aw8695_ff_calc_gain(magnitude, (u16)atomic_read(&haptics->ff_gain));
+		mutex_lock(&haptics->lock);
+		if (!atomic_read(&haptics->ff_cancel) && !haptics->haptic_rtp_mode) {
+			aw8695_haptics_stop(haptics);
+			aw8695_richtap_set_osc_clock(haptics, false);
+			aw8695_haptic_set_gain(haptics, hw_gain);
+			aw8695_haptic_set_bst_vol(haptics, haptics->vmax);
+			aw8695_haptic_set_wav_seq(haptics, 0, 1);
+			aw8695_haptic_set_wav_seq(haptics, 1, 0);
+			aw8695_haptic_set_wav_loop(haptics, 0, 0x0f);
+			aw8695_set_work_mode(haptics, AW8695_RAM_LOOP_MODE);
+			regmap_update_bits(haptics->regmap, AW8695_GO,
+					   AW8695_GO_ENABLE, AW8695_GO_ENABLE);
+			hrtimer_start(&haptics->ff_timer,
+				      ms_to_ktime(duration_ms),
+				      HRTIMER_MODE_REL);
+		}
+		mutex_unlock(&haptics->lock);
+	}
+}
+
+static int aw8695_ff_upload(struct input_dev *dev, struct ff_effect *effect,
+			    struct ff_effect *old)
+{
+	struct aw8695_data *haptics = input_get_drvdata(dev);
+	struct aw8695_ff_slot *slot;
+	u8 *new_data = NULL;
+	u32 new_len = 0;
+	u32 new_rate = 24000;
+	u16 new_mag = 0x7fff;
+	u16 new_dur = 0;
+
+	if (effect->id < 0 || effect->id >= AW8695_FF_MAX_EFFECTS)
+		return -EINVAL;
+
+	if (effect->type == FF_PERIODIC) {
+		struct aw8695_ff_effect_stream stream;
+
+		if (effect->u.periodic.waveform != FF_CUSTOM)
+			return -EINVAL;
+		if (effect->u.periodic.custom_len != sizeof(stream) ||
+		    !effect->u.periodic.custom_data)
+			return -EINVAL;
+		if (copy_from_user(&stream,
+				   (const void __user *)effect->u.periodic.custom_data,
+				   sizeof(stream)))
+			return -EFAULT;
+		if (stream.length == 0 || stream.length > AW8695_FF_MAX_PCM_LEN ||
+		    !stream.data)
+			return -EINVAL;
+
+		new_data = kvmalloc(stream.length, GFP_KERNEL);
+		if (!new_data)
+			return -ENOMEM;
+		if (copy_from_user(new_data, stream.data, stream.length)) {
+			kvfree(new_data);
+			return -EFAULT;
+		}
+		new_len = stream.length;
+		new_rate = stream.play_rate_hz ? stream.play_rate_hz : 24000;
+		new_mag = effect->u.periodic.magnitude;
+	} else if (effect->type == FF_CONSTANT) {
+		new_dur = effect->replay.length;
+		new_mag = abs(effect->u.constant.level);
+	} else {
+		return -EINVAL;
+	}
+
+	mutex_lock(&haptics->ff_slot_lock);
+	slot = &haptics->ff_slots[effect->id];
+	kvfree(slot->data);
+	slot->used = true;
+	slot->type = effect->type;
+	slot->duration_ms = new_dur;
+	slot->magnitude = new_mag;
+	slot->play_rate_hz = new_rate;
+	slot->length = new_len;
+	slot->data = new_data;
+	mutex_unlock(&haptics->ff_slot_lock);
+	return 0;
+}
+
+static int aw8695_ff_erase(struct input_dev *dev, int effect_id)
+{
+	struct aw8695_data *haptics = input_get_drvdata(dev);
+	u8 *old_data = NULL;
+
+	if (effect_id < 0 || effect_id >= AW8695_FF_MAX_EFFECTS)
+		return -EINVAL;
+
+	if (atomic_read(&haptics->ff_active_id) == effect_id) {
+		atomic_set(&haptics->ff_cancel, 1);
+		hrtimer_cancel(&haptics->ff_timer);
+		cancel_work_sync(&haptics->ff_work);
+		cancel_work_sync(&haptics->ff_stop_work);
+		mutex_lock(&haptics->lock);
+		if (!haptics->haptic_rtp_mode)
+			aw8695_haptics_stop(haptics);
+		mutex_unlock(&haptics->lock);
+	}
+
+	mutex_lock(&haptics->ff_slot_lock);
+	if (haptics->ff_slots) {
+		old_data = haptics->ff_slots[effect_id].data;
+		memset(&haptics->ff_slots[effect_id], 0,
+		       sizeof(haptics->ff_slots[effect_id]));
+	}
+	mutex_unlock(&haptics->ff_slot_lock);
+	kvfree(old_data);
+	return 0;
+}
+
+static int aw8695_ff_playback(struct input_dev *dev, int effect_id, int value)
+{
+	struct aw8695_data *haptics = input_get_drvdata(dev);
+
+	if (effect_id < 0 || effect_id >= AW8695_FF_MAX_EFFECTS)
+		return -EINVAL;
+
+	if (value > 0) {
+		hrtimer_try_to_cancel(&haptics->ff_timer);
+		atomic_set(&haptics->ff_active_id, effect_id);
+		atomic_set(&haptics->ff_cancel, 0);
+		if (haptics->rtp_wq)
+			queue_work(haptics->rtp_wq, &haptics->ff_work);
+		else
+			schedule_work(&haptics->ff_work);
+	} else {
+		atomic_set(&haptics->ff_cancel, 1);
+		hrtimer_try_to_cancel(&haptics->ff_timer);
+		if (haptics->rtp_wq)
+			queue_work(haptics->rtp_wq, &haptics->ff_stop_work);
+		else
+			schedule_work(&haptics->ff_stop_work);
+	}
+	return 0;
+}
+
+static void aw8695_ff_set_gain(struct input_dev *dev, u16 gain)
+{
+	struct aw8695_data *haptics = input_get_drvdata(dev);
+
+	atomic_set(&haptics->ff_gain, gain);
+	if (haptics->rtp_wq)
+		queue_work(haptics->rtp_wq, &haptics->ff_gain_work);
+	else
+		schedule_work(&haptics->ff_gain_work);
+}
+
+static void aw8695_ff_cleanup(void *data)
+{
+	struct aw8695_data *haptics = data;
+	int i;
+
+	atomic_set(&haptics->ff_cancel, 1);
+	hrtimer_cancel(&haptics->ff_timer);
+	cancel_work_sync(&haptics->ff_work);
+	cancel_work_sync(&haptics->ff_stop_work);
+	cancel_work_sync(&haptics->ff_gain_work);
+
+	mutex_lock(&haptics->ff_slot_lock);
+	if (haptics->ff_slots) {
+		for (i = 0; i < AW8695_FF_MAX_EFFECTS; i++)
+			kvfree(haptics->ff_slots[i].data);
+		kfree(haptics->ff_slots);
+		haptics->ff_slots = NULL;
+	}
+	mutex_unlock(&haptics->ff_slot_lock);
+}
+
+static int aw8695_ff_init(struct aw8695_data *haptics)
+{
+	struct device *dev = &haptics->client->dev;
+	struct ff_device *ff;
+	int err;
+
+	mutex_init(&haptics->ff_slot_lock);
+	INIT_WORK(&haptics->ff_work, aw8695_ff_work);
+	INIT_WORK(&haptics->ff_stop_work, aw8695_ff_stop_work);
+	INIT_WORK(&haptics->ff_gain_work, aw8695_ff_gain_work);
+	hrtimer_setup(&haptics->ff_timer, aw8695_ff_timer_func,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	atomic_set(&haptics->ff_active_id, -1);
+	atomic_set(&haptics->ff_cancel, 0);
+	atomic_set(&haptics->ff_gain, 0xffff);
+
+	haptics->ff_slots = kcalloc(AW8695_FF_MAX_EFFECTS,
+				    sizeof(*haptics->ff_slots), GFP_KERNEL);
+	if (!haptics->ff_slots)
+		return -ENOMEM;
+
+	err = devm_add_action_or_reset(dev, aw8695_ff_cleanup, haptics);
+	if (err)
+		return err;
+
+	haptics->input_dev = devm_input_allocate_device(dev);
+	if (!haptics->input_dev)
+		return -ENOMEM;
+
+	haptics->input_dev->name = "aw8697_haptic";
+	haptics->input_dev->close = aw8695_close;
+
+	input_set_drvdata(haptics->input_dev, haptics);
+	input_set_capability(haptics->input_dev, EV_FF, FF_CONSTANT);
+	input_set_capability(haptics->input_dev, EV_FF, FF_PERIODIC);
+	input_set_capability(haptics->input_dev, EV_FF, FF_CUSTOM);
+	input_set_capability(haptics->input_dev, EV_FF, FF_GAIN);
+
+	err = input_ff_create(haptics->input_dev, AW8695_FF_MAX_EFFECTS);
+	if (err)
+		return err;
+
+	ff = haptics->input_dev->ff;
+	ff->upload = aw8695_ff_upload;
+	ff->erase = aw8695_ff_erase;
+	ff->playback = aw8695_ff_playback;
+	ff->set_gain = aw8695_ff_set_gain;
+
+	return input_register_device(haptics->input_dev);
+}
+
 static int aw8695_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -3401,32 +3796,16 @@ static int aw8695_probe(struct i2c_client *client)
 	err = aw8695_richtap_init(haptics);
 	if (!err) {
 		if (aw8695_vibrator_init(haptics))
-			dev_warn(dev, "Legacy vibrator sysfs init failed, continuing with RichTap\n");
-		return 0;
+			dev_warn(dev, "Legacy vibrator sysfs init failed, continuing\n");
+	} else {
+		dev_warn(dev, "RichTap init failed (%d), continuing with input-ff\n", err);
 	}
-
-	dev_warn(dev, "RichTap init failed (%d), falling back to input-ff\n", err);
-
-	haptics->input_dev = devm_input_allocate_device(dev);
-	if (!haptics->input_dev)
-		return -ENOMEM;
 
 	INIT_WORK(&haptics->play_work, aw8695_haptics_play_work);
 
-	haptics->input_dev->name = "aw8695-haptics";
-	haptics->input_dev->close = aw8695_close;
-
-	input_set_drvdata(haptics->input_dev, haptics);
-	input_set_capability(haptics->input_dev, EV_FF, FF_RUMBLE);
-
-	err = input_ff_create_memless(haptics->input_dev, NULL,
-				      aw8695_haptics_play);
+	err = aw8695_ff_init(haptics);
 	if (err)
-		return dev_err_probe(dev, err, "Failed to create FF dev\n");
-
-	err = input_register_device(haptics->input_dev);
-	if (err)
-		return dev_err_probe(dev, err, "Failed to register input device\n");
+		return dev_err_probe(dev, err, "Failed to register EV_FF input device\n");
 
 	return 0;
 }
