@@ -452,7 +452,8 @@ static int amb655x_apply_hbm_locked(struct amb655x *ctx, bool enable)
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	int vrefresh = amb655x_get_current_mode(ctx);
-	unsigned int on_delay_ms = (vrefresh == 120) ? 18 : 25;
+	/* Match stock 4.19 amb655x DTSI HBM-on delays (0x19 = 25ms, 0x1E = 30ms). */
+	unsigned int on_delay_ms = (vrefresh == 120) ? 25 : 30;
 	unsigned int off_delay_ms = (vrefresh == 120) ? 8 : 32;
 	int ret = 0;
 
@@ -681,7 +682,12 @@ amb655x_create_backlight(struct mipi_dsi_device *dsi)
 		.max_brightness = AMB655X_MAX_BRIGHTNESS,
 	};
 
-	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
+	/*
+	 * Register as "panel0-backlight" so stock Goodix libgf_hal reads real
+	 * mBrightnessLevel from /sys/class/backlight/panel0-backlight/brightness
+	 * instead of falling back to 0 (which skews optical liveness thresholds).
+	 */
+	return devm_backlight_device_register(dev, "panel0-backlight", dev, dsi,
 					      &amb655x_bl_ops, &props);
 }
 
