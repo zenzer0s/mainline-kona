@@ -1406,7 +1406,25 @@ static int aw8695_init(struct aw8695_data *haptics)
 	if (err)
 		return err;
 
-	err = aw8695_haptic_f0_calibration(haptics);
+	/*
+	 * Skip the audible full-power F0 calibration sweep on every boot so
+	 * the device doesn't buzz loudly during kernel probe (matching stock
+	 * OOS). Use the DTS f0_preset (170.0 Hz) and neutral trim by default;
+	 * on-demand calibration remains available via the sysfs cali node.
+	 */
+	haptics->f0 = haptics->f0_preset;
+	haptics->f0_cali_lra = 0;
+	err = regmap_write(haptics->regmap, AW8695_TRIM_LRA, 0);
+	if (err)
+		return err;
+	err = aw8695_set_work_mode(haptics, AW8695_STANDBY_MODE);
+	if (err)
+		return err;
+	err = regmap_update_bits(haptics->regmap, AW8695_SYSCTRL,
+		AW8695_SYSCTRL_PLAY_MODE_MASK, AW8695_SYSCTRL_PLAY_MODE_RAM);
+	if (err)
+		return err;
+	err = aw8695_haptics_stop(haptics);
 	if (err)
 		return err;
 

@@ -26,7 +26,9 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_crtc.h>
 
-#define AMB655X_DEFAULT_BRIGHTNESS	360
+/* Moderate boot brightness (~12% / 38 nits) so the copied OEM splash ->
+ * bootanimation handoff isn't overly dim or blinding in a dark room. */
+#define AMB655X_DEFAULT_BRIGHTNESS	480
 #define AMB655X_NORMAL_MAX_BRIGHTNESS	2047
 #define AMB655X_MAX_BRIGHTNESS		4095
 
